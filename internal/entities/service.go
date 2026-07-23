@@ -189,6 +189,16 @@ func (s *Service) DeleteRelationship(ctx context.Context, id string) error {
 // per-value scan still requires examining each candidate document, same as
 // any schemaless "search every field" query.
 //
+// Arrays of scalars (e.g. a `tags: ["a", "b"]` property) are handled
+// best-effort: each element is stringified and joined with a space before
+// the regex match, so a search term matching ANY element (or a substring
+// spanning the joined text) matches the entity. Nested sub-documents
+// (arrays of objects, or an object-valued property) are NOT unpacked
+// further — $convert on an object still falls back to "" via onError and
+// simply never matches, same as before this change. That remaining gap is
+// an accepted limitation of a schemaless "search every field" query rather
+// than something worth a bespoke recursive $reduce for.
+//
 // The search term is escaped with regexp.QuoteMeta before being used as a
 // Mongo regex — same ReDoS-prevention pattern as the audit and users search
 // (internal/audit/service.go, internal/users/service.go): a literal
@@ -196,15 +206,43 @@ func (s *Service) DeleteRelationship(ctx context.Context, id string) error {
 func (s *Service) searchEntities(ctx context.Context, filter bson.M, search string, pg *pagination.Params) ([]*Entity, int64, error) {
 	rx := regexp.QuoteMeta(search)
 
+	// stringifyValue reduces a properties value ($$kv.v) to a single string
+	// for regex matching: arrays of scalars are stringified element-by-
+	// element and joined with a space (so "financial-crime" matches inside
+	// tags: ["target", "financial-crime"]); anything else goes through the
+	// same $convert-with-fallback-to-"" as before.
+	stringifyScalar := bson.M{"$convert": bson.M{
+		"input":   "$$this",
+		"to":      "string",
+		"onError": "",
+		"onNull":  "",
+	}}
+	stringifyValue := bson.M{"$cond": bson.A{
+		bson.M{"$isArray": "$$kv.v"},
+		bson.M{"$reduce": bson.M{
+			"input":        "$$kv.v",
+			"initialValue": "",
+			"in": bson.M{"$concat": bson.A{
+				"$$value",
+				bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$$value", ""}}, "", " "}},
+				stringifyScalar,
+			}},
+		}},
+		bson.M{"$convert": bson.M{
+			"input":   "$$kv.v",
+			"to":      "string",
+			"onError": "",
+			"onNull":  "",
+		}},
+	}}
+
 	pipeline := bson.A{}
 	if len(filter) > 0 {
 		pipeline = append(pipeline, bson.M{"$match": filter})
 	}
 	pipeline = append(pipeline,
 		// For each entity, collect the properties entries whose value
-		// (coerced to a string; non-coercible types like arrays/embedded
-		// docs fall back to "" and simply never match, same as an
-		// unmatched substring) contains the search term.
+		// (stringified per stringifyValue above) contains the search term.
 		bson.M{"$addFields": bson.M{
 			"_prop_matches": bson.M{
 				"$filter": bson.M{
@@ -212,12 +250,7 @@ func (s *Service) searchEntities(ctx context.Context, filter bson.M, search stri
 					"as":    "kv",
 					"cond": bson.M{
 						"$regexMatch": bson.M{
-							"input": bson.M{"$convert": bson.M{
-								"input":   "$$kv.v",
-								"to":      "string",
-								"onError": "",
-								"onNull":  "",
-							}},
+							"input":   stringifyValue,
 							"regex":   rx,
 							"options": "i",
 						},

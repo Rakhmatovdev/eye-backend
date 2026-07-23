@@ -51,9 +51,10 @@ func TestLoginLockoutExpiry(t *testing.T) {
 		t.Fatalf("expected positive remaining lockout duration, got %v", remaining)
 	}
 
-	loginMu.Lock()
-	loginAttempts[id].lockUntil = time.Now().Add(-time.Second)
-	loginMu.Unlock()
+	ms := attemptStore().(*MemoryAttemptStore)
+	ms.mu.Lock()
+	ms.data[recordKey(loginKind, id)].LockUntil = time.Now().Add(-time.Second)
+	ms.mu.Unlock()
 
 	if locked, _, _ := CheckLoginLockout(id); locked {
 		t.Fatal("expected lockout to have expired once lockUntil is in the past")

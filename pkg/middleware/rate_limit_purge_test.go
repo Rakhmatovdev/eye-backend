@@ -7,7 +7,7 @@ import (
 
 // TestPurgeExpiredRateLimitEntriesRemovesStaleLogin verifies that a login
 // lockout entry whose window and lockout have both passed is deleted by the
-// purge sweep (same white-box rewind technique as
+// in-memory store's purge sweep (same white-box rewind technique as
 // TestLoginLockoutExpiry: the purge interval is 10 minutes, so we simulate
 // elapsed time by rewinding the stored timestamps instead of sleeping).
 func TestPurgeExpiredRateLimitEntriesRemovesStaleLogin(t *testing.T) {
@@ -17,16 +17,17 @@ func TestPurgeExpiredRateLimitEntriesRemovesStaleLogin(t *testing.T) {
 
 	RecordFailedLogin(id)
 
-	loginMu.Lock()
-	loginAttempts[id].windowEnd = time.Now().Add(-time.Second)
-	loginAttempts[id].lockUntil = time.Now().Add(-time.Second)
-	loginMu.Unlock()
+	ms := attemptStore().(*MemoryAttemptStore)
+	ms.mu.Lock()
+	ms.data[recordKey(loginKind, id)].WindowEnd = time.Now().Add(-time.Second)
+	ms.data[recordKey(loginKind, id)].LockUntil = time.Now().Add(-time.Second)
+	ms.mu.Unlock()
 
-	purgeExpiredRateLimitEntries()
+	ms.purgeExpired()
 
-	loginMu.Lock()
-	_, exists := loginAttempts[id]
-	loginMu.Unlock()
+	ms.mu.Lock()
+	_, exists := ms.data[recordKey(loginKind, id)]
+	ms.mu.Unlock()
 	if exists {
 		t.Fatal("expected expired login attempt entry to be purged")
 	}
@@ -41,11 +42,12 @@ func TestPurgeExpiredRateLimitEntriesKeepsActiveLogin(t *testing.T) {
 
 	RecordFailedLogin(id)
 
-	purgeExpiredRateLimitEntries()
+	ms := attemptStore().(*MemoryAttemptStore)
+	ms.purgeExpired()
 
-	loginMu.Lock()
-	_, exists := loginAttempts[id]
-	loginMu.Unlock()
+	ms.mu.Lock()
+	_, exists := ms.data[recordKey(loginKind, id)]
+	ms.mu.Unlock()
 	if !exists {
 		t.Fatal("expected active login attempt entry to survive the purge")
 	}
@@ -58,15 +60,16 @@ func TestPurgeExpiredRateLimitEntriesRemovesStaleForgotPassword(t *testing.T) {
 
 	RecordForgotPasswordAttempt(id)
 
-	forgotMu.Lock()
-	forgotAttempts[id].windowEnd = time.Now().Add(-time.Second)
-	forgotMu.Unlock()
+	ms := attemptStore().(*MemoryAttemptStore)
+	ms.mu.Lock()
+	ms.data[recordKey(forgotKind, id)].WindowEnd = time.Now().Add(-time.Second)
+	ms.mu.Unlock()
 
-	purgeExpiredRateLimitEntries()
+	ms.purgeExpired()
 
-	forgotMu.Lock()
-	_, exists := forgotAttempts[id]
-	forgotMu.Unlock()
+	ms.mu.Lock()
+	_, exists := ms.data[recordKey(forgotKind, id)]
+	ms.mu.Unlock()
 	if exists {
 		t.Fatal("expected expired forgot-password entry to be purged")
 	}
@@ -80,11 +83,12 @@ func TestPurgeExpiredRateLimitEntriesKeepsActiveForgotPassword(t *testing.T) {
 
 	RecordForgotPasswordAttempt(id)
 
-	purgeExpiredRateLimitEntries()
+	ms := attemptStore().(*MemoryAttemptStore)
+	ms.purgeExpired()
 
-	forgotMu.Lock()
-	_, exists := forgotAttempts[id]
-	forgotMu.Unlock()
+	ms.mu.Lock()
+	_, exists := ms.data[recordKey(forgotKind, id)]
+	ms.mu.Unlock()
 	if !exists {
 		t.Fatal("expected active forgot-password entry to survive the purge")
 	}

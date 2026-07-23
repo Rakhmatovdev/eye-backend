@@ -40,6 +40,17 @@ type Config struct {
 	// AppBaseURL is the frontend origin used to build links embedded in
 	// emails (e.g. the password-reset link).
 	AppBaseURL string `mapstructure:"APP_BASE_URL"`
+
+	// SeedDemoUsers, when true, seeds the built-in demo accounts
+	// (admin@platform.io / analyst@platform.io) even in production. Ignored
+	// outside production, where they're always seeded for a working
+	// out-of-the-box login (dev behavior is unchanged by this flag).
+	SeedDemoUsers bool `mapstructure:"SEED_DEMO_USERS"`
+
+	// SeedAdminPassword, when set, overrides the seeded admin@platform.io
+	// password (hashed at startup same as the built-in default) instead of
+	// the demo password "Admin123!".
+	SeedAdminPassword string `mapstructure:"SEED_ADMIN_PASSWORD"`
 }
 
 // Load reads configuration from .env file and environment variables.
@@ -61,6 +72,7 @@ func Load() (*Config, error) {
 	viper.SetDefault("ANTHROPIC_MODEL", "claude-opus-4-8")
 	viper.SetDefault("SMTP_PORT", "587")
 	viper.SetDefault("APP_BASE_URL", email.DefaultAppBaseURL)
+	viper.SetDefault("SEED_DEMO_USERS", false)
 
 	if err := viper.ReadInConfig(); err != nil {
 		// Not fatal — env vars may be set directly

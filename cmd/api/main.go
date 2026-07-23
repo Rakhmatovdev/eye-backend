@@ -67,8 +67,19 @@ func main() {
 		_ = db.Client().Disconnect(disconnectCtx)
 	}()
 
+	// 3a. Rate limiters: shared Mongo-backed store so login-lockout/
+	// forgot-password state survives restarts and is consistent across
+	// replicas, instead of the in-memory default (which remains the
+	// fallback used before this call and by unit tests).
+	mw.SetAttemptStore(mw.NewMongoAttemptStore(db))
+
 	// 3b. Ensure indexes and seed data
-	if err := seed.Run(ctx, db, log); err != nil {
+	seedCfg := seed.Config{
+		IsProduction:  cfg.IsProduction(),
+		SeedDemoUsers: cfg.SeedDemoUsers,
+		AdminPassword: cfg.SeedAdminPassword,
+	}
+	if err := seed.Run(ctx, db, log, seedCfg); err != nil {
 		log.Fatal("Failed to seed database", zap.Error(err))
 	}
 

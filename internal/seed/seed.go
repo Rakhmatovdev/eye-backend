@@ -9,6 +9,7 @@ import (
 
 	"intelligence-platform/internal/alerts"
 	"intelligence-platform/pkg/crypto"
+	mw "intelligence-platform/pkg/middleware"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -16,12 +17,51 @@ import (
 	"go.uber.org/zap"
 )
 
+// Config carries the (already-resolved) environment decisions Run needs.
+// Kept as a small independent struct rather than importing pkg/config
+// directly, so the pure decision helpers below (shouldSeedDemoUsers,
+// resolveAdminPassword) can be unit-tested without any config/env
+// machinery.
+type Config struct {
+	// IsProduction gates demo user seeding — see shouldSeedDemoUsers.
+	IsProduction bool
+	// SeedDemoUsers is the SEED_DEMO_USERS env override; only consulted in
+	// production.
+	SeedDemoUsers bool
+	// AdminPassword, if non-empty, overrides the default seeded
+	// admin@platform.io password ("Admin123!").
+	AdminPassword string
+}
+
+// shouldSeedDemoUsers decides whether the built-in demo accounts
+// (admin@platform.io / analyst@platform.io) should be seeded. Outside
+// production they always are (unchanged default dev/test behavior); in
+// production they're seeded only when explicitly opted into via
+// SEED_DEMO_USERS=true, so a production deployment doesn't ship known
+// default credentials unless someone asked for them.
+func shouldSeedDemoUsers(isProduction, seedDemoUsersEnv bool) bool {
+	if !isProduction {
+		return true
+	}
+	return seedDemoUsersEnv
+}
+
+// resolveAdminPassword returns the password to hash and seed for
+// admin@platform.io: the SEED_ADMIN_PASSWORD override if set, otherwise the
+// default demo password.
+func resolveAdminPassword(override string) string {
+	if override != "" {
+		return override
+	}
+	return "Admin123!"
+}
+
 // Run ensures indexes and seed data exist.
-func Run(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
+func Run(ctx context.Context, db *mongo.Database, log *zap.Logger, cfg Config) error {
 	if err := ensureIndexes(ctx, db); err != nil {
 		log.Warn("failed to create some indexes", zap.Error(err))
 	}
-	if err := seedUsers(ctx, db, log); err != nil {
+	if err := seedUsers(ctx, db, log, cfg); err != nil {
 		return err
 	}
 	if err := seedIncidents(ctx, db, log); err != nil {
@@ -53,6 +93,9 @@ func Run(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
 	}
 	if err := alerts.EnsureIndexes(ctx, db); err != nil {
 		log.Warn("failed to create some alerts indexes", zap.Error(err))
+	}
+	if err := mw.EnsureIndexes(ctx, db); err != nil {
+		log.Warn("failed to create some rate-limit indexes", zap.Error(err))
 	}
 	if err := seedAlerts(ctx, db, log); err != nil {
 		return err
@@ -110,8 +153,13 @@ func ensureIndexes(ctx context.Context, db *mongo.Database) error {
 	return nil
 }
 
-func seedUsers(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
-	adminHash, err := crypto.HashPassword("Admin123!")
+func seedUsers(ctx context.Context, db *mongo.Database, log *zap.Logger, cfg Config) error {
+	if !shouldSeedDemoUsers(cfg.IsProduction, cfg.SeedDemoUsers) {
+		log.Info("skipping demo user seed (production and SEED_DEMO_USERS is not set)")
+		return nil
+	}
+
+	adminHash, err := crypto.HashPassword(resolveAdminPassword(cfg.AdminPassword))
 	if err != nil {
 		return err
 	}
@@ -354,12 +402,12 @@ func seedEntities(ctx context.Context, db *mongo.Database, log *zap.Logger) erro
 // seedSensors inserts a synthetic surveillance sensor network (cameras, drones,
 // radar, SIGINT collectors) plus detections that identify seeded entities — the
 // "which sensor saw whom, where, when" feed that powers person-finding. All data
-// is fictional demo data. Idempotent (only when empty).
+// is fictional demo data. Sensors and detections are each only inserted once
+// (per-collection empty check); detection *timestamps*, however, are
+// re-baselined to now-relative values on every boot regardless — see the
+// refreshSeededTimestamps call below and its doc comment for why.
 func seedSensors(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
 	col := db.Collection("sensors")
-	if n, _ := col.CountDocuments(ctx, bson.M{}); n > 0 {
-		return nil
-	}
 	now := time.Now()
 	sen := func(id, name, typ, status string, lat, lng float64, area string, radius int, res, class string) bson.M {
 		return bson.M{"_id": id, "name": name, "type": typ, "status": status, "lat": lat, "lng": lng,
@@ -380,8 +428,10 @@ func seedSensors(ctx context.Context, db *mongo.Database, log *zap.Logger) error
 		sen("sig-001", "SIGINT Collector Alpha", "sigint", "online", 41.2995, 69.2401, "Tashkent metro", 15000, "COMINT", "secret"),
 		sen("sig-002", "SIGINT Collector Bravo", "sigint", "degraded", 42.8746, 74.5698, "Bishkek", 12000, "COMINT", "secret"),
 	}
-	if _, err := col.InsertMany(ctx, sensors); err != nil {
-		return err
+	if n, _ := col.CountDocuments(ctx, bson.M{}); n == 0 {
+		if _, err := col.InsertMany(ctx, sensors); err != nil {
+			return err
+		}
 	}
 
 	dcol := db.Collection("detections")
@@ -402,16 +452,36 @@ func seedSensors(ctx context.Context, db *mongo.Database, log *zap.Logger) error
 		det("det-009", "sig-002", "SIGINT Collector Bravo", "ent-019", "CryptoAsia Exchange", "signal", 0.68, 42.8746, 74.5698, "Bishkek", 34*time.Hour),
 		det("det-010", "drn-001", "UAV Reaper-7 (patrol)", "ent-005", "Bekzod Toshmatov", "thermal", 0.64, 40.7841, 72.3417, "Fergana Valley", 40*time.Hour),
 		det("det-011", "cam-003", "Dostuk Border — Lane 3 ANPR", "", "Unidentified vehicle", "plate_match", 0.55, 40.7700, 69.2900, "Dostuk Border Crossing", 3*time.Hour),
-		det("det-012", "cam-002", "TAS Airport — Passport Control", "ent-007", "Sergei Volkov", "face_match", 0.93, 41.2585, 69.2805, "Tashkent Intl Airport", 46*time.Hour),
+		// 20 minutes after det-001 on the same sensor (cam-002) — inside
+		// DetectCoLocation's 30-minute window (internal/analytics), so the
+		// co_location detector has a real pair (Karimov & Volkov, both at
+		// TAS Airport Passport Control) to flag via GET /analytics/patterns.
+		det("det-012", "cam-002", "TAS Airport — Passport Control", "ent-007", "Sergei Volkov", "face_match", 0.93, 41.2585, 69.2805, "Tashkent Intl Airport", 2*time.Hour+20*time.Minute),
 		det("det-013", "rad-001", "Border Radar North", "", "Unattributed track", "motion", 0.60, 42.3417, 69.5901, "Shymkent sector", 1*time.Hour),
 		det("det-014", "cam-005", "Almaty BC — Dragon Capital Lobby", "ent-002", "Zhang Wei", "face_match", 0.90, 43.2220, 76.8512, "Almaty Business Center", 52*time.Hour),
 		det("det-015", "sig-001", "SIGINT Collector Alpha", "ent-011", "Hassan Al-Rashidi", "signal", 0.77, 41.2850, 69.2100, "Tashkent metro", 6*time.Hour),
 		det("det-016", "drn-002", "UAV Shadow-3 (loiter)", "ent-009", "Timur Umarov", "thermal", 0.74, 38.5598, 68.7739, "Dushanbe approach", 15*time.Hour),
 	}
-	if _, err := dcol.InsertMany(ctx, detections); err != nil {
-		return err
+	if n, _ := dcol.CountDocuments(ctx, bson.M{}); n == 0 {
+		if _, err := dcol.InsertMany(ctx, detections); err != nil {
+			return err
+		}
+		log.Info("seeded sensors + detections", zap.Int("sensors", len(sensors)), zap.Int("detections", len(detections)))
 	}
-	log.Info("seeded sensors + detections", zap.Int("sensors", len(sensors)), zap.Int("detections", len(detections)))
+
+	// Re-baseline every seeded detection's timestamp to now-relative on
+	// EVERY boot, not just when first inserted. Without this, a detection's
+	// `timestamp` is fixed at whatever moment it was first written — as
+	// real wall-clock time moves on, the AI pattern detectors' recency
+	// windows (co_location's 30-minute gap window and burst_activity's
+	// 24h/48h windows; internal/analytics) see these demo detections as
+	// ever-older, and eventually always outside those windows, so
+	// GET /analytics/patterns permanently stops finding them. Scoped to the
+	// known seeded detection _ids only (via a per-_id $set), so any
+	// detection produced by a real sensor/user is never touched.
+	if err := refreshSeededTimestamps(ctx, dcol, "timestamp", detections); err != nil {
+		log.Warn("failed to refresh seeded detection timestamps", zap.Error(err))
+	}
 	return nil
 }
 
@@ -541,14 +611,47 @@ func upsertByID(ctx context.Context, col *mongo.Collection, docs []interface{}) 
 	return nil
 }
 
-// seedEvents inserts time-stamped events for the Timeline / Time Analysis view.
-// entity_id values reference the seeded entities. Timestamps are relative to now
-// so the timeline reads as recent activity. Idempotent (only when empty).
-func seedEvents(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
-	col := db.Collection("events")
-	if n, _ := col.CountDocuments(ctx, bson.M{}); n > 0 {
+// refreshSeededTimestamps re-baselines a single time.Time field back to the
+// now-relative value baked into each doc, for exactly the known seeded
+// _ids in `docs` — no other document in the collection is touched. Each
+// doc's `field` was computed once (as `now.Add(-ago)`) at the moment this
+// process built the `docs` slice, so calling this on every boot (not just
+// when the collection was empty and freshly inserted) keeps seeded
+// detections/events looking "recent" for as long as the process keeps
+// restarting, which is what the analytics pattern detectors' recency
+// windows (internal/analytics) depend on. Uses BulkWrite so a large seed
+// list is a single round trip; a doc missing the `_id` or `field` key is
+// skipped rather than erroring, since InsertMany already validated shape.
+func refreshSeededTimestamps(ctx context.Context, col *mongo.Collection, field string, docs []interface{}) error {
+	models := make([]mongo.WriteModel, 0, len(docs))
+	for _, d := range docs {
+		doc, ok := d.(bson.M)
+		if !ok {
+			continue
+		}
+		id, hasID := doc["_id"]
+		val, hasField := doc[field]
+		if !hasID || !hasField {
+			continue
+		}
+		models = append(models, mongo.NewUpdateOneModel().
+			SetFilter(bson.M{"_id": id}).
+			SetUpdate(bson.M{"$set": bson.M{field: val}}))
+	}
+	if len(models) == 0 {
 		return nil
 	}
+	_, err := col.BulkWrite(ctx, models)
+	return err
+}
+
+// seedEvents inserts time-stamped events for the Timeline / Time Analysis view.
+// entity_id values reference the seeded entities. Timestamps are relative to now
+// so the timeline reads as recent activity. Documents are only inserted once
+// (empty-collection check), but their timestamps are re-baselined to
+// now-relative values on every boot regardless — see refreshSeededTimestamps.
+func seedEvents(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
+	col := db.Collection("events")
 	now := time.Now()
 	ev := func(id, entityID, typ, title, desc, loc string, ago time.Duration) bson.M {
 		return bson.M{"_id": id, "entity_id": entityID, "type": typ, "title": title,
@@ -568,10 +671,20 @@ func seedEvents(ctx context.Context, db *mongo.Database, log *zap.Logger) error 
 		ev("ev-011", "ent-052", "cargo", "Flagged Rail Shipment", "Container manifest mismatch on the Termez–Afghan corridor.", "Termez, UZ", 2*24*time.Hour),
 		ev("ev-012", "ent-001", "meeting", "Encrypted Call Intercept", "Signal intercept: discussion of 'shipment' arrival and crypto payment.", "Tashkent, UZ", 18*time.Hour),
 	}
-	if _, err := col.InsertMany(ctx, docs); err != nil {
-		return err
+	if n, _ := col.CountDocuments(ctx, bson.M{}); n == 0 {
+		if _, err := col.InsertMany(ctx, docs); err != nil {
+			return err
+		}
+		log.Info("seeded timeline events", zap.Int("count", len(docs)))
 	}
-	log.Info("seeded timeline events", zap.Int("count", len(docs)))
+
+	// Re-baseline every seeded event's timestamp to now-relative on every
+	// boot (see refreshSeededTimestamps's doc comment on seedSensors above
+	// for why) — scoped to the known seeded event _ids only, never touching
+	// events created by real users/analysts.
+	if err := refreshSeededTimestamps(ctx, col, "timestamp", docs); err != nil {
+		log.Warn("failed to refresh seeded event timestamps", zap.Error(err))
+	}
 	return nil
 }
 
