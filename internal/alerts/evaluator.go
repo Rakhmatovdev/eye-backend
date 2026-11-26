@@ -3,6 +3,7 @@ package alerts
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +34,11 @@ type Candidate struct {
 	EntityID    string
 	ThreatID    string
 	DetectionID string
+	// AuditIP/AuditBucket identify an audit_anomaly candidate: no single
+	// document is the "subject" (the anomaly is a count over a time window),
+	// so the subject is a (source IP, window) pair instead.
+	AuditIP     string
+	AuditBucket string
 	Title       string
 	Message     string
 }
@@ -40,7 +46,10 @@ type Candidate struct {
 // DedupeKey returns the stable key identifying a (rule, subject) pair. The
 // evaluator upserts on (rule_id, subject_key) so the same subject never
 // re-alerts on every tick — only once per rule, ever (until the alert or
-// underlying data is removed).
+// underlying data is removed). For audit_anomaly, "ever" is scoped to one
+// time window: a burst that continues into the next window gets a fresh key
+// (via AuditBucket) and alerts again, rather than going silent forever after
+// the first hit.
 func DedupeKey(ruleID string, c Candidate) string {
 	switch {
 	case c.DetectionID != "":
@@ -49,6 +58,8 @@ func DedupeKey(ruleID string, c Candidate) string {
 		return ruleID + "|threat|" + c.ThreatID
 	case c.EntityID != "":
 		return ruleID + "|entity|" + c.EntityID
+	case c.AuditIP != "":
+		return ruleID + "|audit|" + c.AuditIP + "|" + c.AuditBucket
 	default:
 		return ruleID + "|unknown"
 	}
@@ -146,6 +157,61 @@ func EvaluateRiskThreshold(ents []EntityInput, minScore float64) []Candidate {
 	return out
 }
 
+// AuditLogInput is the subset of an audit.AuditLog the audit_anomaly rule
+// needs. Duplicated here (rather than importing internal/audit) to keep this
+// package dependency-free of sibling domain packages, matching the
+// convention the other *Input types above already use.
+type AuditLogInput struct {
+	IP        string
+	Result    string
+	Timestamp time.Time
+}
+
+// EvaluateAuditAnomaly returns one Candidate per source IP with at least
+// threshold failed requests recorded in the trailing window ending at now.
+// Callers are expected to have already restricted logs to roughly the right
+// time range (a DB query filter); this function still re-checks Timestamp
+// against the exact cutoff so a slightly-too-wide caller query can't inflate
+// counts. windowMinutes/threshold <= 0 disables the rule (returns nil) rather
+// than matching everything.
+func EvaluateAuditAnomaly(logs []AuditLogInput, windowMinutes, threshold int, now time.Time) []Candidate {
+	if windowMinutes <= 0 || threshold <= 0 {
+		return nil
+	}
+	window := time.Duration(windowMinutes) * time.Minute
+	cutoff := now.Add(-window)
+	bucket := now.Truncate(window).Format(time.RFC3339)
+
+	counts := map[string]int{}
+	for _, l := range logs {
+		if l.Result != "failure" || l.IP == "" || l.Timestamp.Before(cutoff) {
+			continue
+		}
+		counts[l.IP]++
+	}
+
+	ips := make([]string, 0, len(counts))
+	for ip := range counts {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips) // deterministic order — map iteration isn't
+
+	var out []Candidate
+	for _, ip := range ips {
+		count := counts[ip]
+		if count < threshold {
+			continue
+		}
+		out = append(out, Candidate{
+			AuditIP:     ip,
+			AuditBucket: bucket,
+			Title:       "Repeated failed requests from one source",
+			Message:     fmt.Sprintf("%d failed requests from %s in the last %d minutes (threshold: %d).", count, ip, windowMinutes, threshold),
+		})
+	}
+	return out
+}
+
 /* --------------------------- background evaluator ------------------------- */
 
 // StartEvaluator runs the rule-evaluation loop forever. Call once, in a
@@ -187,6 +253,8 @@ func runEvaluation(db *mongo.Database, hub *realtime.Hub, log *zap.Logger) {
 			candidates = evalThreatClassRule(ctx, db, rule.Params, log)
 		case "risk_threshold":
 			candidates = evalRiskThresholdRule(ctx, db, rule.Params, log)
+		case "audit_anomaly":
+			candidates = evalAuditAnomalyRule(ctx, db, rule.Params, log)
 		default:
 			continue
 		}
@@ -209,6 +277,7 @@ func insertIfNew(ctx context.Context, db *mongo.Database, hub *realtime.Hub, log
 		ThreatID:    cand.ThreatID,
 		DetectionID: cand.DetectionID,
 		SubjectKey:  key,
+		State:       "new",
 		CreatedAt:   time.Now(),
 	}
 
@@ -227,7 +296,9 @@ func insertIfNew(ctx context.Context, db *mongo.Database, hub *realtime.Hub, log
 
 	log.Info("alerts: new alert", zap.String("rule", rule.Name), zap.String("subject_key", key))
 	if hub != nil {
-		hub.BroadcastMessage(map[string]interface{}{"type": "alert", "data": doc})
+		// The hub is shared by all authenticated users. Only send invalidation;
+		// clients fetch alert content through the clearance-filtered REST API.
+		hub.BroadcastMessage(map[string]interface{}{"type": "alerts_changed"})
 	}
 }
 
@@ -329,6 +400,48 @@ func evalRiskThresholdRule(ctx context.Context, db *mongo.Database, params map[s
 		inputs = append(inputs, EntityInput{ID: r.ID, Label: resolveLabel(r.Properties), RiskScore: score, HasScore: hasScore})
 	}
 	return EvaluateRiskThreshold(inputs, minScore)
+}
+
+func evalAuditAnomalyRule(ctx context.Context, db *mongo.Database, params map[string]interface{}, log *zap.Logger) []Candidate {
+	windowMinutes, ok := toFloat64(params["window_minutes"])
+	if !ok || windowMinutes <= 0 {
+		windowMinutes = 5
+	}
+	threshold, ok := toFloat64(params["threshold"])
+	if !ok || threshold <= 0 {
+		threshold = 5
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-time.Duration(windowMinutes) * time.Minute)
+
+	// internal/audit's AuditLog.Timestamp is tagged `bson:"ts"` (not
+	// "timestamp") — the collection's actual field name.
+	cur, err := db.Collection("audit_logs").Find(ctx, bson.M{
+		"result": "failure",
+		"ts":     bson.M{"$gte": cutoff},
+	})
+	if err != nil {
+		log.Error("alerts: failed to query audit logs", zap.Error(err))
+		return nil
+	}
+	defer cur.Close(ctx)
+
+	var rows []struct {
+		IP     string    `bson:"ip"`
+		Result string    `bson:"result"`
+		TS     time.Time `bson:"ts"`
+	}
+	if err := cur.All(ctx, &rows); err != nil {
+		log.Error("alerts: failed to decode audit logs", zap.Error(err))
+		return nil
+	}
+
+	inputs := make([]AuditLogInput, 0, len(rows))
+	for _, r := range rows {
+		inputs = append(inputs, AuditLogInput{IP: r.IP, Result: r.Result, Timestamp: r.TS})
+	}
+	return EvaluateAuditAnomaly(inputs, int(windowMinutes), int(threshold), now)
 }
 
 func fetchWatchlistSet(ctx context.Context, db *mongo.Database) (map[string]bool, error) {

@@ -40,8 +40,22 @@ func NewService(db *mongo.Database, log *zap.Logger, cfg Config) *Service {
 
 // Chat answers a user message, grounded in a live platform snapshot. It picks a
 // provider based on config and availability, falling back gracefully.
-func (s *Service) Chat(ctx context.Context, req ChatRequest) ChatResponse {
-	system := s.systemPrompt(ctx, req.Context)
+func (s *Service) Chat(ctx context.Context, req ChatRequest, scope Scope) (ChatResponse, error) {
+	evidence, err := s.gatherEvidence(ctx, req.EntityIDs, scope)
+	if err != nil {
+		return ChatResponse{}, err
+	}
+	return s.ChatWithEvidence(ctx, req, evidence)
+}
+
+// ChatWithEvidence runs the configured provider against evidence that an
+// upstream authorization boundary has already scoped (for example, a case
+// workspace). It preserves the same strict citation validation as Chat.
+func (s *Service) ChatWithEvidence(ctx context.Context, req ChatRequest, evidence []Evidence) (ChatResponse, error) {
+	if len(evidence) == 0 {
+		return evidenceFallback(evidence), nil
+	}
+	system := evidencePrompt(evidence)
 
 	// Assemble the running conversation.
 	msgs := make([]ChatMessage, 0, len(req.History)+1)
@@ -62,7 +76,9 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) ChatResponse {
 
 	if tryLocal && s.cfg.OllamaURL != "" {
 		if reply, err := s.callOllama(ctx, system, msgs); err == nil && strings.TrimSpace(reply) != "" {
-			return ChatResponse{Reply: reply, Source: "local:" + s.cfg.OllamaModel}
+			if response, ok := groundedResponse(reply, "local:"+s.cfg.OllamaModel, evidence); ok {
+				return response, nil
+			}
 		} else if err != nil {
 			s.log.Debug("ollama unavailable, falling back", zap.Error(err))
 		}
@@ -70,13 +86,15 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) ChatResponse {
 
 	if tryClaude && s.cfg.AnthropicAPIKey != "" {
 		if reply, err := s.callClaude(ctx, system, msgs); err == nil && strings.TrimSpace(reply) != "" {
-			return ChatResponse{Reply: reply, Source: "claude"}
+			if response, ok := groundedResponse(reply, "claude", evidence); ok {
+				return response, nil
+			}
 		} else if err != nil {
 			s.log.Warn("claude call failed, falling back", zap.Error(err))
 		}
 	}
 
-	return ChatResponse{Reply: s.simulatedReply(ctx, req.Message), Source: "simulated"}
+	return evidenceFallback(evidence), nil
 }
 
 func (s *Service) chats() *mongo.Collection { return s.db.Collection("ai_chats") }
@@ -84,17 +102,21 @@ func (s *Service) chats() *mongo.Collection { return s.db.Collection("ai_chats")
 // SaveChat persists one chat exchange to the `ai_chats` collection. It is
 // best-effort: a failure is logged but never returned to the caller, so a
 // storage hiccup never fails the already-answered chat response.
-func (s *Service) SaveChat(ctx context.Context, userID, message, reply, source string) {
+func (s *Service) SaveChat(ctx context.Context, userID, message string, response ChatResponse) {
 	if userID == "" {
 		userID = "anonymous"
 	}
 	doc := ChatHistoryEntry{
-		ID:        uuid.New().String(),
-		UserID:    userID,
-		Message:   message,
-		Reply:     reply,
-		Source:    source,
-		Timestamp: time.Now(),
+		ID:              uuid.New().String(),
+		UserID:          userID,
+		Message:         message,
+		Reply:           response.Reply,
+		Source:          response.Source,
+		Citations:       response.Citations,
+		Claims:          response.Claims,
+		Grounding:       response.Grounding,
+		ContextEvidence: response.ContextEvidence,
+		Timestamp:       time.Now(),
 	}
 	if _, err := s.chats().InsertOne(ctx, doc); err != nil {
 		s.log.Error("failed to persist ai chat exchange", zap.Error(err))
@@ -103,7 +125,7 @@ func (s *Service) SaveChat(ctx context.Context, userID, message, reply, source s
 
 // History returns the current user's most recent chat exchanges, oldest
 // first, capped at limit (default/invalid -> 50, max 200).
-func (s *Service) History(ctx context.Context, userID string, limit int) ([]*ChatHistoryEntry, error) {
+func (s *Service) History(ctx context.Context, userID string, limit int, scope Scope) ([]*ChatHistoryEntry, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -122,7 +144,17 @@ func (s *Service) History(ctx context.Context, userID string, limit int) ([]*Cha
 	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
 		list[i], list[j] = list[j], list[i]
 	}
-	return list, nil
+	visible := make([]*ChatHistoryEntry, 0, len(list))
+	for _, entry := range list {
+		allowed, err := s.historyAllowed(ctx, entry, scope)
+		if err != nil {
+			return nil, err
+		}
+		if allowed {
+			visible = append(visible, entry)
+		}
+	}
+	return visible, nil
 }
 
 /* ------------------------------ Ollama (local) --------------------------- */
@@ -242,105 +274,4 @@ func (s *Service) callClaude(ctx context.Context, system string, msgs []ChatMess
 		}
 	}
 	return sb.String(), nil
-}
-
-/* ------------------------------ Grounding / snapshot --------------------- */
-
-type snapshot struct {
-	Entities        int64
-	Sensors         int64
-	Threats         int64
-	CriticalThreats int64
-	OpenIncidents   int64
-	ActiveMissions  int64
-	TopThreats      []string
-	OpenIncidentTit []string
-}
-
-func (s *Service) gather(ctx context.Context) snapshot {
-	var sn snapshot
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	sn.Entities, _ = s.db.Collection("entities").CountDocuments(ctx, bson.M{})
-	sn.Sensors, _ = s.db.Collection("sensors").CountDocuments(ctx, bson.M{})
-	sn.Threats, _ = s.db.Collection("mil_threats").CountDocuments(ctx, bson.M{})
-	sn.CriticalThreats, _ = s.db.Collection("mil_threats").CountDocuments(ctx, bson.M{"threat_level": "critical"})
-	sn.OpenIncidents, _ = s.db.Collection("security_incidents").CountDocuments(ctx, bson.M{"status": bson.M{"$in": bson.A{"open", "investigating"}}})
-	sn.ActiveMissions, _ = s.db.Collection("mil_missions").CountDocuments(ctx, bson.M{"status": "active"})
-
-	if cur, err := s.db.Collection("mil_threats").Find(ctx, bson.M{}, options.Find().SetLimit(6)); err == nil {
-		var rows []struct {
-			Designation string `bson:"designation"`
-			Level       string `bson:"threat_level"`
-		}
-		_ = cur.All(ctx, &rows)
-		for _, r := range rows {
-			sn.TopThreats = append(sn.TopThreats, fmt.Sprintf("%s [%s]", r.Designation, r.Level))
-		}
-	}
-	if cur, err := s.db.Collection("security_incidents").Find(ctx, bson.M{"status": bson.M{"$in": bson.A{"open", "investigating"}}}, options.Find().SetLimit(6)); err == nil {
-		var rows []struct {
-			Title    string `bson:"title"`
-			Severity string `bson:"severity"`
-		}
-		_ = cur.All(ctx, &rows)
-		for _, r := range rows {
-			sn.OpenIncidentTit = append(sn.OpenIncidentTit, fmt.Sprintf("%s (%s)", r.Title, r.Severity))
-		}
-	}
-	return sn
-}
-
-func (s *Service) systemPrompt(ctx context.Context, viewing string) string {
-	sn := s.gather(ctx)
-	var b strings.Builder
-	b.WriteString("You are the AI analyst assistant for \"Ko'z\", a Palantir-style intelligence and defense platform. ")
-	b.WriteString("You help analysts interpret entities, surveillance detections, security incidents, and the military common operating picture (units, threats, missions). ")
-	b.WriteString("Answer concisely and operationally, like an intelligence analyst. Ground your answers in the LIVE SNAPSHOT below; if something isn't in the data, say so plainly. This is a demo environment with synthetic data — do not claim access to real-world systems.\n\n")
-	b.WriteString("LIVE SNAPSHOT:\n")
-	fmt.Fprintf(&b, "- Entities in graph: %d\n- Surveillance sensors: %d\n- Threat tracks: %d (critical: %d)\n- Open security incidents: %d\n- Active missions: %d\n",
-		sn.Entities, sn.Sensors, sn.Threats, sn.CriticalThreats, sn.OpenIncidents, sn.ActiveMissions)
-	if len(sn.TopThreats) > 0 {
-		b.WriteString("- Threats: " + strings.Join(sn.TopThreats, "; ") + "\n")
-	}
-	if len(sn.OpenIncidentTit) > 0 {
-		b.WriteString("- Open incidents: " + strings.Join(sn.OpenIncidentTit, "; ") + "\n")
-	}
-	if strings.TrimSpace(viewing) != "" {
-		b.WriteString("\nThe analyst is currently viewing: " + viewing + "\n")
-	}
-	return b.String()
-}
-
-// simulatedReply produces a useful, data-grounded answer with no LLM, so the
-// assistant works in the demo even when neither Ollama nor Claude is available.
-func (s *Service) simulatedReply(ctx context.Context, message string) string {
-	sn := s.gather(ctx)
-	m := strings.ToLower(message)
-	switch {
-	case strings.Contains(m, "threat") || strings.Contains(m, "hostile") || strings.Contains(m, "tahdid"):
-		if len(sn.TopThreats) == 0 {
-			return "No active threat tracks are currently in the common operating picture."
-		}
-		return fmt.Sprintf("There are %d threat tracks (%d critical). Current tracks: %s.",
-			sn.Threats, sn.CriticalThreats, strings.Join(sn.TopThreats, "; "))
-	case strings.Contains(m, "incident") || strings.Contains(m, "security") || strings.Contains(m, "xavfsiz"):
-		if len(sn.OpenIncidentTit) == 0 {
-			return "No open security incidents right now."
-		}
-		return fmt.Sprintf("There are %d open security incidents: %s.",
-			sn.OpenIncidents, strings.Join(sn.OpenIncidentTit, "; "))
-	case strings.Contains(m, "sensor") || strings.Contains(m, "camera") || strings.Contains(m, "kamera") || strings.Contains(m, "surveil"):
-		return fmt.Sprintf("The surveillance network has %d sensors feeding detections into the platform.", sn.Sensors)
-	case strings.Contains(m, "mission") || strings.Contains(m, "operation") || strings.Contains(m, "missiya"):
-		return fmt.Sprintf("There are %d active missions on the operations board.", sn.ActiveMissions)
-	case strings.Contains(m, "entit") || strings.Contains(m, "graph") || strings.Contains(m, "summary") || strings.Contains(m, "overview"):
-		return fmt.Sprintf("Platform snapshot — %d entities in the graph, %d sensors, %d threat tracks (%d critical), %d open incidents, %d active missions.",
-			sn.Entities, sn.Sensors, sn.Threats, sn.CriticalThreats, sn.OpenIncidents, sn.ActiveMissions)
-	default:
-		return fmt.Sprintf("I'm the Ko'z analyst assistant (offline mode — no local or cloud model connected). "+
-			"I can summarize live data: %d entities, %d sensors, %d threat tracks (%d critical), %d open incidents, %d active missions. "+
-			"Ask me about threats, incidents, sensors, or missions. To enable full natural-language answers, run a local Ollama model or set an Anthropic API key.",
-			sn.Entities, sn.Sensors, sn.Threats, sn.CriticalThreats, sn.OpenIncidents, sn.ActiveMissions)
-	}
 }

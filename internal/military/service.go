@@ -149,10 +149,21 @@ func (s *Service) DeleteMission(ctx context.Context, id string) error {
 
 func (s *Service) Stats(ctx context.Context) (*Stats, error) {
 	st := &Stats{}
-	st.Units, _ = s.units().CountDocuments(ctx, bson.M{})
-	st.UnitsReady, _ = s.units().CountDocuments(ctx, bson.M{"readiness": "green"})
-	st.Threats, _ = s.threats().CountDocuments(ctx, bson.M{})
-	st.CriticalThreats, _ = s.threats().CountDocuments(ctx, bson.M{"threat_level": "critical"})
-	st.ActiveMissions, _ = s.missions().CountDocuments(ctx, bson.M{"status": "active"})
+	var err error
+	if st.Units, err = s.units().CountDocuments(ctx, bson.M{}); err != nil {
+		return nil, err
+	}
+	if st.UnitsReady, err = s.units().CountDocuments(ctx, bson.M{"readiness": "green"}); err != nil {
+		return nil, err
+	}
+	if st.Threats, err = s.threats().CountDocuments(ctx, bson.M{}); err != nil {
+		return nil, err
+	}
+	if st.CriticalThreats, err = s.threats().CountDocuments(ctx, bson.M{"threat_level": "critical"}); err != nil {
+		return nil, err
+	}
+	if st.ActiveMissions, err = s.missions().CountDocuments(ctx, bson.M{"status": "active"}); err != nil {
+		return nil, err
+	}
 	return st, nil
 }

@@ -2,6 +2,8 @@ package accesscontrol
 
 import (
 	"net/http"
+	"strings"
+	"time"
 
 	"intelligence-platform/pkg/errors"
 	mw "intelligence-platform/pkg/middleware"
@@ -36,7 +38,11 @@ func RequirePermission(svc *RBACService, resource, action string) gin.HandlerFun
 		}
 
 		ok, err := svc.HasPermission(c.Request.Context(), userID, resource, action)
-		if err != nil || !ok {
+		if err != nil {
+			errors.Abort(c, errors.ErrInternal)
+			return
+		}
+		if !ok {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 				"success": false,
 				"error":   gin.H{"message": "permission denied: " + resource + ":" + action},
@@ -97,4 +103,66 @@ func (h *Handler) AssignPermissions(c *gin.Context) {
 		return
 	}
 	errors.OK(c, gin.H{"message": "permissions assigned"})
+}
+
+type ABACCheckRequest struct {
+	Subject          *SubjectAttributes     `json:"subject,omitempty"`
+	Object           ObjectAttributes       `json:"object" binding:"required"`
+	Action           string                 `json:"action" binding:"required"`
+	Context          *ContextAttributes     `json:"context,omitempty"`
+	SampleProperties map[string]interface{} `json:"sample_properties,omitempty"`
+}
+
+// EvaluateABAC godoc - POST /api/v1/security/abac/evaluate
+func (h *Handler) EvaluateABAC(c *gin.Context) {
+	var req ABACCheckRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		errors.FailMsg(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	isAdmin := strings.EqualFold(mw.GetUserRole(c), "admin")
+	sub := SubjectAttributes{
+		UserID:         mw.GetUserID(c),
+		Roles:          []string{mw.GetUserRole(c)},
+		ClearanceLevel: mw.GetClearanceLevel(c),
+		IsAdmin:        isAdmin,
+	}
+	if isAdmin && req.Subject != nil {
+		sub = *req.Subject
+	}
+
+	ctxEnv := ContextAttributes{
+		ClientIP:    c.ClientIP(),
+		Timestamp:   time.Now().UTC(),
+		MFAVerified: true,
+	}
+	if isAdmin && req.Context != nil {
+		ctxEnv = *req.Context
+		if ctxEnv.Timestamp.IsZero() {
+			ctxEnv.Timestamp = time.Now().UTC()
+		}
+	}
+
+	decision := h.svc.EvaluateABAC(c.Request.Context(), sub, req.Object, req.Action, ctxEnv)
+	if decision.Permitted {
+		sample := req.SampleProperties
+		if len(sample) == 0 {
+			sample = map[string]interface{}{
+				"name":     "Karimov Jasur",
+				"pinfl":    "30101901234567",
+				"passport": "AA1234567",
+				"phone":    "+998901234567",
+				"stir":     "201122334",
+				"plate":    "01 A 777 AA",
+				"kadastr":  "10:01:00:01:02:0001",
+				"card":     "8600123456789012",
+			}
+		}
+		if len(decision.MaskFields) > 0 {
+			decision.MaskedPreview = DynamicDataMasking(sample, decision.MaskFields)
+		} else {
+			decision.MaskedPreview = sample
+		}
+	}
+	errors.OK(c, decision)
 }

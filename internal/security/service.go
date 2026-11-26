@@ -28,12 +28,30 @@ func (s *Service) blocklist() *mongo.Collection { return s.db.Collection("blockl
 func (s *Service) vulns() *mongo.Collection     { return s.db.Collection("vulnerabilities") }
 
 func (s *Service) GetDashboardStats(ctx context.Context) (map[string]interface{}, error) {
-	criticalOpen, _ := s.incidents().CountDocuments(ctx, bson.M{"severity": "critical", "status": bson.M{"$ne": "resolved"}})
-	highOpen, _ := s.incidents().CountDocuments(ctx, bson.M{"severity": "high", "status": bson.M{"$ne": "resolved"}})
-	totalOpen, _ := s.incidents().CountDocuments(ctx, bson.M{"status": bson.M{"$ne": "resolved"}})
-	blockedCount, _ := s.blocklist().CountDocuments(ctx, bson.M{})
-	openVulns, _ := s.vulns().CountDocuments(ctx, bson.M{"status": bson.M{"$in": bson.A{"open", "patching"}}})
-	criticalVulns, _ := s.vulns().CountDocuments(ctx, bson.M{"severity": "critical", "status": bson.M{"$nin": bson.A{"resolved"}}})
+	criticalOpen, err := s.incidents().CountDocuments(ctx, bson.M{"severity": "critical", "status": bson.M{"$ne": "resolved"}})
+	if err != nil {
+		return nil, err
+	}
+	highOpen, err := s.incidents().CountDocuments(ctx, bson.M{"severity": "high", "status": bson.M{"$ne": "resolved"}})
+	if err != nil {
+		return nil, err
+	}
+	totalOpen, err := s.incidents().CountDocuments(ctx, bson.M{"status": bson.M{"$ne": "resolved"}})
+	if err != nil {
+		return nil, err
+	}
+	blockedCount, err := s.blocklist().CountDocuments(ctx, bson.M{})
+	if err != nil {
+		return nil, err
+	}
+	openVulns, err := s.vulns().CountDocuments(ctx, bson.M{"status": bson.M{"$in": bson.A{"open", "patching"}}})
+	if err != nil {
+		return nil, err
+	}
+	criticalVulns, err := s.vulns().CountDocuments(ctx, bson.M{"severity": "critical", "status": bson.M{"$nin": bson.A{"resolved"}}})
+	if err != nil {
+		return nil, err
+	}
 
 	riskScore := 12 + int(criticalOpen)*16 + int(highOpen)*7 + int(openVulns)*3 + int(criticalVulns)*6
 	if riskScore > 100 {
@@ -98,8 +116,14 @@ func (s *Service) GetIncident(ctx context.Context, id string) (*SecurityIncident
 }
 
 func (s *Service) UpdateIncidentStatus(ctx context.Context, id, status string) error {
-	_, err := s.incidents().UpdateByID(ctx, id, bson.M{"$set": bson.M{"status": status}})
-	return err
+	result, err := s.incidents().UpdateByID(ctx, id, bson.M{"$set": bson.M{"status": status}})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
+	return nil
 }
 
 func (s *Service) ResolveIncident(ctx context.Context, id string) error {
@@ -107,8 +131,14 @@ func (s *Service) ResolveIncident(ctx context.Context, id string) error {
 }
 
 func (s *Service) AssignIncident(ctx context.Context, id, assignee string) error {
-	_, err := s.incidents().UpdateByID(ctx, id, bson.M{"$set": bson.M{"assignee": assignee}})
-	return err
+	result, err := s.incidents().UpdateByID(ctx, id, bson.M{"$set": bson.M{"assignee": assignee}})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
+	return nil
 }
 
 func (s *Service) AddToBlocklist(ctx context.Context, req CreateBlocklistRequest, addedBy string) (*BlocklistItem, error) {
@@ -146,8 +176,14 @@ func (s *Service) ListBlocklist(ctx context.Context) ([]*BlocklistItem, error) {
 }
 
 func (s *Service) RemoveFromBlocklist(ctx context.Context, id string) error {
-	_, err := s.blocklist().DeleteOne(ctx, bson.M{"_id": id})
-	return err
+	result, err := s.blocklist().DeleteOne(ctx, bson.M{"_id": id})
+	if err != nil {
+		return err
+	}
+	if result.DeletedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
+	return nil
 }
 
 func (s *Service) ListVulnerabilities(ctx context.Context) ([]*Vulnerability, error) {

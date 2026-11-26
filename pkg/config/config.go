@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"intelligence-platform/pkg/email"
@@ -11,6 +12,8 @@ import (
 
 // Config holds all application configuration.
 type Config struct {
+	BackupDir        string   `mapstructure:"BACKUP_DIR"`
+	BackupKey        string   `mapstructure:"BACKUP_KEY"`
 	Port             string   `mapstructure:"PORT"`
 	MongoURI         string   `mapstructure:"MONGO_URI"`
 	DBName           string   `mapstructure:"DB_NAME"`
@@ -37,6 +40,13 @@ type Config struct {
 	SMTPPassword string `mapstructure:"SMTP_PASSWORD"`
 	SMTPFrom     string `mapstructure:"SMTP_FROM"`
 
+	// Optional local document extraction tools. Keep empty to disable OCR for
+	// images/PDFs; plain text, JSON and CSV extraction remains available.
+	TesseractPath    string `mapstructure:"TESSERACT_PATH"`
+	PDFToTextPath    string `mapstructure:"PDFTOTEXT_PATH"`
+	OCRLanguages     string `mapstructure:"OCR_LANGUAGES"`
+	TelegramBotToken string `mapstructure:"TELEGRAM_BOT_TOKEN"`
+
 	// AppBaseURL is the frontend origin used to build links embedded in
 	// emails (e.g. the password-reset link).
 	AppBaseURL string `mapstructure:"APP_BASE_URL"`
@@ -55,12 +65,22 @@ type Config struct {
 
 // Load reads configuration from .env file and environment variables.
 func Load() (*Config, error) {
+	// Keep repeated loads independent. AutomaticEnv alone does not expose
+	// environment-only keys to Unmarshal unless they are explicitly bound.
+	viper := viper.New()
+	configType := reflect.TypeOf(Config{})
+	for i := 0; i < configType.NumField(); i++ {
+		if err := viper.BindEnv(configType.Field(i).Tag.Get("mapstructure")); err != nil {
+			return nil, fmt.Errorf("failed to bind configuration: %w", err)
+		}
+	}
 	viper.SetConfigFile(".env")
 	viper.SetConfigType("env")
 	viper.AutomaticEnv()
 
 	// Set defaults
 	viper.SetDefault("PORT", "8080")
+	viper.SetDefault("BACKUP_DIR", "var/backups")
 	viper.SetDefault("ENVIRONMENT", "development")
 	viper.SetDefault("DB_NAME", "intelligence_db")
 	viper.SetDefault("MONGO_URI", "mongodb://localhost:27017")
@@ -71,6 +91,7 @@ func Load() (*Config, error) {
 	viper.SetDefault("OLLAMA_MODEL", "llama3.2")
 	viper.SetDefault("ANTHROPIC_MODEL", "claude-opus-4-8")
 	viper.SetDefault("SMTP_PORT", "587")
+	viper.SetDefault("OCR_LANGUAGES", "uzb+rus+eng")
 	viper.SetDefault("APP_BASE_URL", email.DefaultAppBaseURL)
 	viper.SetDefault("SEED_DEMO_USERS", false)
 
@@ -85,6 +106,7 @@ func Load() (*Config, error) {
 	}
 
 	// Parse CORS origins from comma-separated string
+	cfg.CORSOrigins = nil
 	originsRaw := viper.GetString("CORS_ORIGINS")
 	if originsRaw != "" {
 		parts := strings.Split(originsRaw, ",")
@@ -97,7 +119,7 @@ func Load() (*Config, error) {
 	}
 
 	if len(cfg.CORSOrigins) == 0 {
-		cfg.CORSOrigins = []string{"http://localhost:3000", "http://localhost:5173"}
+		cfg.CORSOrigins = []string{"http://localhost:3000", "http://localhost:3001", "http://localhost:5173"}
 	}
 
 	// In production, refuse to boot with the built-in default JWT secrets.

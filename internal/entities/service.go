@@ -2,9 +2,10 @@ package entities
 
 import (
 	"context"
-	"regexp"
 	"time"
 
+	"intelligence-platform/internal/attachments"
+	"intelligence-platform/internal/classification"
 	"intelligence-platform/pkg/pagination"
 
 	"github.com/google/uuid"
@@ -26,6 +27,57 @@ func NewService(db *mongo.Database, log *zap.Logger) *Service {
 func (s *Service) entities() *mongo.Collection      { return s.db.Collection("entities") }
 func (s *Service) relationships() *mongo.Collection { return s.db.Collection("relationships") }
 func (s *Service) caseEntities() *mongo.Collection  { return s.db.Collection("case_entities") }
+
+// nestedValueMaxDepth bounds how many levels of array/object nesting
+// stringifyValueExpr unrolls — see searchEntities for why this is a static,
+// finite unroll rather than a real recursive aggregation operator.
+const nestedValueMaxDepth = 3
+
+// stringifyValueExpr builds a Mongo aggregation expression that reduces the
+// value at ref (an aggregation field-path/variable reference, e.g. "$$kv.v")
+// to a single searchable string:
+//   - a plain scalar is $convert'ed to string (falling back to "" on
+//     error/null, e.g. for a literal null property value);
+//   - an array has each element stringified (recursively, one depth level
+//     consumed) and space-joined;
+//   - an object has each of its values stringified (recursively) and
+//     space-joined, via $objectToArray to enumerate them.
+//
+// depth is decremented on every recursive call and stops unrolling at 0,
+// falling back to the scalar conversion — this is what keeps the generated
+// expression finite instead of trying to model arbitrary recursion, which
+// MongoDB's aggregation language has no primitive for short of $function.
+func stringifyValueExpr(ref interface{}, depth int) bson.M {
+	scalar := bson.M{"$convert": bson.M{
+		"input":   ref,
+		"to":      "string",
+		"onError": "",
+		"onNull":  "",
+	}}
+	if depth <= 0 {
+		return scalar
+	}
+
+	joinReduce := func(input interface{}, elementRef string) bson.M {
+		return bson.M{"$reduce": bson.M{
+			"input":        input,
+			"initialValue": "",
+			"in": bson.M{"$concat": bson.A{
+				"$$value",
+				bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$$value", ""}}, "", " "}},
+				stringifyValueExpr(elementRef, depth-1),
+			}},
+		}}
+	}
+
+	return bson.M{"$switch": bson.M{
+		"branches": bson.A{
+			bson.M{"case": bson.M{"$isArray": ref}, "then": joinReduce(ref, "$$this")},
+			bson.M{"case": bson.M{"$eq": bson.A{bson.M{"$type": ref}, "object"}}, "then": joinReduce(bson.M{"$objectToArray": ref}, "$$this.v")},
+		},
+		"default": scalar,
+	}}
+}
 
 func (s *Service) CreateEntity(ctx context.Context, req CreateEntityRequest) (*Entity, error) {
 	now := time.Now()
@@ -55,17 +107,72 @@ func (s *Service) GetEntity(ctx context.Context, id string) (*Entity, error) {
 	return e, nil
 }
 
+func (s *Service) CheckClearance(ctx context.Context, id string, clearance int, admin bool) error {
+	if admin {
+		return s.entities().FindOne(ctx, bson.M{"_id": id}).Err()
+	}
+	var row struct {
+		Classification string `bson:"classification"`
+	}
+	if err := s.entities().FindOne(ctx, bson.M{"_id": id}).Decode(&row); err != nil {
+		return err
+	}
+	if !classification.CanRead(clearance, row.Classification) {
+		return mongo.ErrNoDocuments
+	}
+	return nil
+}
+
 // ListEntities returns entities matching the optional search/type filters. If
 // pg is nil, pagination is not applied and every matching entity is returned
 // (preserves pre-pagination behaviour for callers that don't send
 // ?page=/&limit=). The returned int64 is the total match count (0 when pg is
 // nil, since callers that skip pagination don't need it).
 func (s *Service) ListEntities(ctx context.Context, search, entType string, pg *pagination.Params) ([]*Entity, int64, error) {
+	return s.ListEntitiesFiltered(ctx, search, entType, "", pg)
+}
+
+// ListEntitiesFiltered shares filters between paginated search and exports.
+func (s *Service) ListEntitiesFiltered(ctx context.Context, search, entType, classification string, pg *pagination.Params) ([]*Entity, int64, error) {
 	filter := bson.M{}
-	if entType != "" {
+	if classification != "" && classification != "all" {
+		filter["classification"] = classification
+	}
+	if entType != "" && entType != "all" {
 		filter["type"] = entType
 	}
+	return s.listWithFilter(ctx, filter, search, pg)
+}
 
+func (s *Service) ListEntitiesAccessible(ctx context.Context, search, entType, selectedClassification string, clearance int, admin bool, pg *pagination.Params) ([]*Entity, int64, error) {
+	filter := bson.M{}
+	if !admin {
+		allowed := classification.AllowedLabels(clearance)
+		if selectedClassification != "" && selectedClassification != "all" {
+			found := false
+			for _, label := range allowed {
+				if label == selectedClassification {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return []*Entity{}, 0, nil
+			}
+			filter["classification"] = selectedClassification
+		} else {
+			filter["classification"] = bson.M{"$in": allowed}
+		}
+	} else if selectedClassification != "" && selectedClassification != "all" {
+		filter["classification"] = selectedClassification
+	}
+	if entType != "" && entType != "all" {
+		filter["type"] = entType
+	}
+	return s.listWithFilter(ctx, filter, search, pg)
+}
+
+func (s *Service) listWithFilter(ctx context.Context, filter bson.M, search string, pg *pagination.Params) ([]*Entity, int64, error) {
 	if search != "" {
 		return s.searchEntities(ctx, filter, search, pg)
 	}
@@ -88,7 +195,7 @@ func (s *Service) ListEntities(ctx context.Context, search, entType string, pg *
 	if err != nil {
 		return nil, 0, err
 	}
-	opts := options.Find().SetSkip(pg.Skip()).SetLimit(pg.Take())
+	opts := options.Find().SetSort(bson.D{{Key: "updated_at", Value: -1}, {Key: "_id", Value: 1}}).SetSkip(pg.Skip()).SetLimit(pg.Take())
 	cur, err := s.entities().Find(ctx, filter, opts)
 	if err != nil {
 		return nil, 0, err
@@ -160,11 +267,25 @@ func (s *Service) DeleteEntity(ctx context.Context, id string) error {
 		return err
 	}
 
+	if err := attachments.DeleteAllForSubject(ctx, s.db, attachments.SubjectEntity, id); err != nil {
+		return err
+	}
+
 	return nil
 }
 
 // DeleteRelationship removes a single relationship by ID.
-func (s *Service) DeleteRelationship(ctx context.Context, id string) error {
+func (s *Service) DeleteRelationship(ctx context.Context, id string, clearance int, admin bool) error {
+	var rel Relationship
+	if err := s.relationships().FindOne(ctx, bson.M{"_id": id}).Decode(&rel); err != nil {
+		return err
+	}
+	if err := s.CheckClearance(ctx, rel.EntityIDFrom, clearance, admin); err != nil {
+		return err
+	}
+	if err := s.CheckClearance(ctx, rel.EntityIDTo, clearance, admin); err != nil {
+		return err
+	}
 	res, err := s.relationships().DeleteOne(ctx, bson.M{"_id": id})
 	if err != nil {
 		return err
@@ -189,52 +310,35 @@ func (s *Service) DeleteRelationship(ctx context.Context, id string) error {
 // per-value scan still requires examining each candidate document, same as
 // any schemaless "search every field" query.
 //
-// Arrays of scalars (e.g. a `tags: ["a", "b"]` property) are handled
-// best-effort: each element is stringified and joined with a space before
-// the regex match, so a search term matching ANY element (or a substring
-// spanning the joined text) matches the entity. Nested sub-documents
-// (arrays of objects, or an object-valued property) are NOT unpacked
-// further — $convert on an object still falls back to "" via onError and
-// simply never matches, same as before this change. That remaining gap is
-// an accepted limitation of a schemaless "search every field" query rather
-// than something worth a bespoke recursive $reduce for.
+// Arrays of scalars (e.g. a `tags: ["a", "b"]` property) and nested
+// sub-documents (an object-valued property, arrays of objects, or objects
+// nested inside those) are all handled: stringifyValueExpr recurses into
+// arrays and objects up to nestedValueMaxDepth levels, stringifying and
+// space-joining every scalar it finds along the way, so a search term
+// matching any leaf value — however deeply nested — matches the entity.
+// The recursion is unrolled at query-build time in Go (not a MongoDB
+// $function/server-side-JS call, which many Atlas tiers disable and which
+// would add its own attack surface) into a fixed-depth, static aggregation
+// expression — same tradeoff as any bounded-depth schemaless traversal.
 //
 // The search term is escaped with regexp.QuoteMeta before being used as a
 // Mongo regex — same ReDoS-prevention pattern as the audit and users search
 // (internal/audit/service.go, internal/users/service.go): a literal
 // substring match, never a user-supplied regex.
 func (s *Service) searchEntities(ctx context.Context, filter bson.M, search string, pg *pagination.Params) ([]*Entity, int64, error) {
-	rx := regexp.QuoteMeta(search)
+	pipeline := entitySearchPipeline(filter, search)
+	return s.runEntitySearch(ctx, pipeline, pg)
+}
 
-	// stringifyValue reduces a properties value ($$kv.v) to a single string
-	// for regex matching: arrays of scalars are stringified element-by-
-	// element and joined with a space (so "financial-crime" matches inside
-	// tags: ["target", "financial-crime"]); anything else goes through the
-	// same $convert-with-fallback-to-"" as before.
-	stringifyScalar := bson.M{"$convert": bson.M{
-		"input":   "$$this",
-		"to":      "string",
-		"onError": "",
-		"onNull":  "",
-	}}
-	stringifyValue := bson.M{"$cond": bson.A{
-		bson.M{"$isArray": "$$kv.v"},
-		bson.M{"$reduce": bson.M{
-			"input":        "$$kv.v",
-			"initialValue": "",
-			"in": bson.M{"$concat": bson.A{
-				"$$value",
-				bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$$value", ""}}, "", " "}},
-				stringifyScalar,
-			}},
-		}},
-		bson.M{"$convert": bson.M{
-			"input":   "$$kv.v",
-			"to":      "string",
-			"onError": "",
-			"onNull":  "",
-		}},
-	}}
+func entitySearchPipeline(filter bson.M, search string) bson.A {
+	patterns := smartSearchPatterns(search)
+	stringifyValue := stringifyValueExpr("$$kv.v", nestedValueMaxDepth)
+	propertyMatches := bson.A{}
+	typeMatches := bson.A{}
+	for _, rx := range patterns {
+		propertyMatches = append(propertyMatches, bson.M{"$regexMatch": bson.M{"input": stringifyValue, "regex": rx, "options": "i"}})
+		typeMatches = append(typeMatches, bson.M{"type": bson.M{"$regex": rx, "$options": "i"}})
+	}
 
 	pipeline := bson.A{}
 	if len(filter) > 0 {
@@ -246,26 +350,21 @@ func (s *Service) searchEntities(ctx context.Context, filter bson.M, search stri
 		bson.M{"$addFields": bson.M{
 			"_prop_matches": bson.M{
 				"$filter": bson.M{
-					"input": bson.M{"$objectToArray": "$properties"},
+					"input": bson.M{"$objectToArray": bson.M{"$ifNull": bson.A{"$properties", bson.M{}}}},
 					"as":    "kv",
-					"cond": bson.M{
-						"$regexMatch": bson.M{
-							"input":   stringifyValue,
-							"regex":   rx,
-							"options": "i",
-						},
-					},
+					"cond":  bson.M{"$or": propertyMatches},
 				},
 			},
 		}},
 		bson.M{"$match": bson.M{
-			"$or": bson.A{
-				bson.M{"type": bson.M{"$regex": rx, "$options": "i"}},
-				bson.M{"$expr": bson.M{"$gt": bson.A{bson.M{"$size": "$_prop_matches"}, 0}}},
-			},
+			"$or": append(typeMatches, bson.M{"$expr": bson.M{"$gt": bson.A{bson.M{"$size": "$_prop_matches"}, 0}}}),
 		}},
 		bson.M{"$unset": "_prop_matches"},
 	)
+	return pipeline
+}
+
+func (s *Service) runEntitySearch(ctx context.Context, pipeline bson.A, pg *pagination.Params) ([]*Entity, int64, error) {
 
 	if pg == nil {
 		cur, err := s.entities().Aggregate(ctx, pipeline)
@@ -282,7 +381,7 @@ func (s *Service) searchEntities(ctx context.Context, filter bson.M, search stri
 	}
 
 	facetPipeline := append(pipeline, bson.M{"$facet": bson.M{
-		"data":  bson.A{bson.M{"$skip": pg.Skip()}, bson.M{"$limit": pg.Take()}},
+		"data":  bson.A{bson.M{"$sort": bson.D{{Key: "updated_at", Value: -1}, {Key: "_id", Value: 1}}}, bson.M{"$skip": pg.Skip()}, bson.M{"$limit": pg.Take()}},
 		"total": bson.A{bson.M{"$count": "count"}},
 	}})
 
@@ -317,13 +416,29 @@ func (s *Service) searchEntities(ctx context.Context, filter bson.M, search stri
 }
 
 func (s *Service) CreateRelationship(ctx context.Context, req CreateRelationshipRequest) (*Relationship, error) {
+	if req.EntityIDFrom == req.EntityIDTo || (req.Confidence != nil && (*req.Confidence < 0 || *req.Confidence > 1)) || len([]rune(req.EvidenceSource)) > 200 || len(req.EvidenceIDs) > 20 {
+		return nil, ErrInvalidRelationshipEvidence
+	}
+	if req.ValidFrom != nil && req.ValidTo != nil && req.ValidTo.Before(*req.ValidFrom) {
+		return nil, ErrInvalidRelationshipEvidence
+	}
+	for _, entityID := range []string{req.EntityIDFrom, req.EntityIDTo} {
+		if err := s.entities().FindOne(ctx, bson.M{"_id": entityID}).Err(); err != nil {
+			return nil, err
+		}
+	}
 	r := &Relationship{
-		ID:           uuid.New().String(),
-		EntityIDFrom: req.EntityIDFrom,
-		EntityIDTo:   req.EntityIDTo,
-		Type:         req.Type,
-		Properties:   req.Properties,
-		CreatedAt:    time.Now(),
+		ID:             uuid.New().String(),
+		EntityIDFrom:   req.EntityIDFrom,
+		EntityIDTo:     req.EntityIDTo,
+		Type:           req.Type,
+		EvidenceSource: req.EvidenceSource,
+		EvidenceIDs:    req.EvidenceIDs,
+		Confidence:     req.Confidence,
+		ValidFrom:      req.ValidFrom,
+		ValidTo:        req.ValidTo,
+		Properties:     req.Properties,
+		CreatedAt:      time.Now(),
 	}
 	if r.Properties == nil {
 		r.Properties = map[string]interface{}{}
@@ -335,6 +450,17 @@ func (s *Service) CreateRelationship(ctx context.Context, req CreateRelationship
 }
 
 func (s *Service) Expand(ctx context.Context, nodeID string) ([]*Entity, []*Relationship, error) {
+	return s.ExpandAccessible(ctx, nodeID, 5, true)
+}
+
+func (s *Service) ExpandAccessible(ctx context.Context, nodeID string, clearance int, admin bool) ([]*Entity, []*Relationship, error) {
+	allowedIDs, err := s.accessibleEntityIDs(ctx, clearance, admin)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !allowedIDs[nodeID] {
+		return nil, nil, mongo.ErrNoDocuments
+	}
 	cur, err := s.relationships().Find(ctx, bson.M{
 		"$or": bson.A{
 			bson.M{"entity_id_from": nodeID},
@@ -352,7 +478,12 @@ func (s *Service) Expand(ctx context.Context, nodeID string) ([]*Entity, []*Rela
 	}
 
 	nodeIDs := map[string]bool{nodeID: true}
+	visibleRels := make([]*Relationship, 0, len(rels))
 	for _, r := range rels {
+		if !allowedIDs[r.EntityIDFrom] || !allowedIDs[r.EntityIDTo] {
+			continue
+		}
+		visibleRels = append(visibleRels, r)
 		nodeIDs[r.EntityIDFrom] = true
 		nodeIDs[r.EntityIDTo] = true
 	}
@@ -361,10 +492,21 @@ func (s *Service) Expand(ctx context.Context, nodeID string) ([]*Entity, []*Rela
 	if err != nil {
 		return nil, nil, err
 	}
-	return entities, rels, nil
+	return entities, visibleRels, nil
 }
 
 func (s *Service) FindPath(ctx context.Context, startID, endID string) ([]*Entity, []*Relationship, error) {
+	return s.FindPathAccessible(ctx, startID, endID, 5, true)
+}
+
+func (s *Service) FindPathAccessible(ctx context.Context, startID, endID string, clearance int, admin bool) ([]*Entity, []*Relationship, error) {
+	allowedIDs, err := s.accessibleEntityIDs(ctx, clearance, admin)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !allowedIDs[startID] || !allowedIDs[endID] {
+		return nil, nil, mongo.ErrNoDocuments
+	}
 	// Load the full relationship set and BFS over an undirected graph.
 	cur, err := s.relationships().Find(ctx, bson.M{})
 	if err != nil {
@@ -376,6 +518,13 @@ func (s *Service) FindPath(ctx context.Context, startID, endID string) ([]*Entit
 	if err := cur.All(ctx, &allRels); err != nil {
 		return nil, nil, err
 	}
+	visibleRels := make([]*Relationship, 0, len(allRels))
+	for _, r := range allRels {
+		if allowedIDs[r.EntityIDFrom] && allowedIDs[r.EntityIDTo] {
+			visibleRels = append(visibleRels, r)
+		}
+	}
+	allRels = visibleRels
 
 	adj := map[string][]string{}
 	for _, r := range allRels {
@@ -438,6 +587,29 @@ func (s *Service) FindPath(ctx context.Context, startID, endID string) ([]*Entit
 		}
 	}
 	return entities, rels, nil
+}
+
+func (s *Service) accessibleEntityIDs(ctx context.Context, clearance int, admin bool) (map[string]bool, error) {
+	filter := bson.M{}
+	if !admin {
+		filter["classification"] = bson.M{"$in": classification.AllowedLabels(clearance)}
+	}
+	cur, err := s.entities().Find(ctx, filter, options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var docs []struct {
+		ID string `bson:"_id"`
+	}
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	ids := make(map[string]bool, len(docs))
+	for _, doc := range docs {
+		ids[doc.ID] = true
+	}
+	return ids, nil
 }
 
 func (s *Service) entitiesByIDs(ctx context.Context, ids []string) ([]*Entity, error) {

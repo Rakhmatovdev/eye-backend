@@ -1,13 +1,16 @@
 package alerts
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestEvaluateWatchlistDetection(t *testing.T) {
 	watchlist := map[string]bool{"ent-009": true}
 	dets := []DetectionInput{
 		{ID: "det-1", EntityID: "ent-009", EntityName: "Timur Umarov"},
 		{ID: "det-2", EntityID: "ent-001", EntityName: "Alisher Karimov"}, // not watchlisted
-		{ID: "det-3", EntityID: "", EntityName: "Unattributed track"},    // no entity at all
+		{ID: "det-3", EntityID: "", EntityName: "Unattributed track"},     // no entity at all
 	}
 
 	got := EvaluateWatchlistDetection(dets, watchlist)
@@ -73,6 +76,58 @@ func TestEvaluateRiskThreshold_BoundaryIsInclusive(t *testing.T) {
 	}
 }
 
+func TestEvaluateAuditAnomaly(t *testing.T) {
+	now := time.Date(2026, 7, 27, 12, 7, 0, 0, time.UTC)
+	logs := []AuditLogInput{
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now.Add(-1 * time.Minute)},
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now.Add(-2 * time.Minute)},
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now.Add(-3 * time.Minute)},
+		{IP: "203.0.113.9", Result: "success", Timestamp: now.Add(-1 * time.Minute)}, // not a failure — excluded
+		{IP: "198.51.100.4", Result: "failure", Timestamp: now.Add(-1 * time.Minute)},
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now.Add(-10 * time.Minute)}, // outside 5m window — excluded
+	}
+
+	got := EvaluateAuditAnomaly(logs, 5, 3, now)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 candidate, got %d: %+v", len(got), got)
+	}
+	if got[0].AuditIP != "203.0.113.9" {
+		t.Fatalf("expected 203.0.113.9 (3 failures >= threshold), got %+v", got[0])
+	}
+	if got[0].AuditBucket == "" {
+		t.Fatal("expected a non-empty bucket key")
+	}
+}
+
+func TestEvaluateAuditAnomaly_DisabledWhenParamsNonPositive(t *testing.T) {
+	logs := []AuditLogInput{{IP: "203.0.113.9", Result: "failure", Timestamp: time.Now()}}
+	if got := EvaluateAuditAnomaly(logs, 0, 3, time.Now()); got != nil {
+		t.Fatalf("expected nil with windowMinutes<=0, got %+v", got)
+	}
+	if got := EvaluateAuditAnomaly(logs, 5, 0, time.Now()); got != nil {
+		t.Fatalf("expected nil with threshold<=0, got %+v", got)
+	}
+}
+
+func TestEvaluateAuditAnomaly_SameWindowSameBucket(t *testing.T) {
+	now1 := time.Date(2026, 7, 27, 12, 1, 0, 0, time.UTC)
+	now2 := time.Date(2026, 7, 27, 12, 4, 0, 0, time.UTC) // still inside the same 5-minute bucket
+	logs := []AuditLogInput{
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now1},
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now1},
+		{IP: "203.0.113.9", Result: "failure", Timestamp: now1},
+	}
+
+	first := EvaluateAuditAnomaly(logs, 5, 3, now1)
+	second := EvaluateAuditAnomaly(logs, 5, 3, now2)
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("expected both evaluations to produce a candidate, got %+v / %+v", first, second)
+	}
+	if DedupeKey("rule-a", first[0]) != DedupeKey("rule-a", second[0]) {
+		t.Fatal("expected the same dedupe key within one time bucket (no duplicate alert spam per tick)")
+	}
+}
+
 func TestDedupeKey(t *testing.T) {
 	cases := []struct {
 		name string
@@ -82,6 +137,7 @@ func TestDedupeKey(t *testing.T) {
 		{"detection wins", Candidate{DetectionID: "det-1", ThreatID: "t-1", EntityID: "ent-1"}, "rule-a|detection|det-1"},
 		{"threat when no detection", Candidate{ThreatID: "t-1", EntityID: "ent-1"}, "rule-a|threat|t-1"},
 		{"entity only", Candidate{EntityID: "ent-1"}, "rule-a|entity|ent-1"},
+		{"audit anomaly", Candidate{AuditIP: "203.0.113.9", AuditBucket: "2026-07-27T12:00:00Z"}, "rule-a|audit|203.0.113.9|2026-07-27T12:00:00Z"},
 		{"nothing set", Candidate{}, "rule-a|unknown"},
 	}
 	for _, tc := range cases {

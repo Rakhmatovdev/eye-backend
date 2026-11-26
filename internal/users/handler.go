@@ -1,6 +1,7 @@
 package users
 
 import (
+	stderrors "errors"
 	"net/http"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	"intelligence-platform/pkg/pagination"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // Handler handles HTTP requests for user endpoints.
@@ -105,6 +107,10 @@ func (h *Handler) Update(c *gin.Context) {
 // Delete godoc - DELETE /api/v1/users/:id
 func (h *Handler) Delete(c *gin.Context) {
 	id := c.Param("id")
+	if id == mw.GetUserID(c) {
+		errors.FailMsg(c, http.StatusBadRequest, "cannot delete your own account")
+		return
+	}
 	if err := h.svc.Delete(c.Request.Context(), id); err != nil {
 		errors.Fail(c, errors.ErrNotFound)
 		return
@@ -115,7 +121,15 @@ func (h *Handler) Delete(c *gin.Context) {
 // Suspend godoc - POST /api/v1/users/:id/suspend
 func (h *Handler) Suspend(c *gin.Context) {
 	id := c.Param("id")
+	if id == mw.GetUserID(c) {
+		errors.FailMsg(c, http.StatusBadRequest, "cannot suspend your own account")
+		return
+	}
 	if err := h.svc.Suspend(c.Request.Context(), id); err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.FailMsg(c, http.StatusInternalServerError, "failed to suspend user")
 		return
 	}
@@ -126,6 +140,10 @@ func (h *Handler) Suspend(c *gin.Context) {
 func (h *Handler) Activate(c *gin.Context) {
 	id := c.Param("id")
 	if err := h.svc.Activate(c.Request.Context(), id); err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.FailMsg(c, http.StatusInternalServerError, "failed to activate user")
 		return
 	}

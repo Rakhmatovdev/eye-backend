@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"regexp"
+	"sync"
 	"time"
 
 	"intelligence-platform/pkg/pagination"
@@ -20,6 +21,7 @@ const zeroHash = "00000000000000000000000000000000000000000000000000000000000000
 type Service struct {
 	db  *mongo.Database
 	log *zap.Logger
+	mu  sync.Mutex
 }
 
 func NewService(db *mongo.Database, log *zap.Logger) *Service {
@@ -48,7 +50,66 @@ func (s *Service) nextSeq(ctx context.Context, name string) (int64, error) {
 	return res.Seq, nil
 }
 
+// ComputeHash calculates the SHA-256 chain hash for an audit entry.
+func ComputeHash(userID, action, resource, ip, result string, ts time.Time, prevHash string) string {
+	data := fmt.Sprintf("%s:%s:%s:%s:%s:%s", userID, action, resource, ip, result, ts.Format(time.RFC3339))
+	hasher := sha256.New()
+	hasher.Write([]byte(data + prevHash))
+	return fmt.Sprintf("%x", hasher.Sum(nil))
+}
+
+func hashMatches(entry *AuditLog) bool {
+	if entry == nil || entry.Hash == "" {
+		return false
+	}
+	prev := entry.PrevHash
+	if prev == "" {
+		prev = zeroHash
+	}
+	if ComputeHash(entry.UserID, entry.Action, entry.Resource, entry.IP, entry.Result, entry.Timestamp.UTC(), prev) == entry.Hash {
+		return true
+	}
+	return ComputeHash(entry.UserID, entry.Action, entry.Resource, entry.IP, entry.Result, entry.Timestamp.In(time.Local), prev) == entry.Hash
+}
+
+// VerifyEntries checks cryptographic hash integrity and prev_hash linkage for a slice of logs ordered oldest-to-newest.
+func VerifyEntries(entries []*AuditLog) ChainVerification {
+	out := ChainVerification{
+		Valid:      true,
+		Checked:    len(entries),
+		VerifiedAt: time.Now().UTC(),
+	}
+	if len(entries) == 0 {
+		return out
+	}
+	out.LatestHash = entries[len(entries)-1].Hash
+	for i, entry := range entries {
+		if !hashMatches(entry) {
+			out.Valid = false
+			out.FirstBrokenID = entry.ID
+			out.Reason = "hash_mismatch"
+			return out
+		}
+		if i == 0 && entry.ID == 1 && entry.PrevHash != "" && entry.PrevHash != zeroHash {
+			out.Valid = false
+			out.FirstBrokenID = entry.ID
+			out.Reason = "invalid_genesis_prev_hash"
+			return out
+		}
+		if i > 0 && entry.PrevHash != entries[i-1].Hash {
+			out.Valid = false
+			out.FirstBrokenID = entry.ID
+			out.Reason = "prev_hash_mismatch"
+			return out
+		}
+	}
+	return out
+}
+
 func (s *Service) Log(ctx context.Context, userID, action, resource, ip, result string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// Get the previous hash from the most recent record.
 	lastHash := zeroHash
 	var last AuditLog
@@ -57,11 +118,8 @@ func (s *Service) Log(ctx context.Context, userID, action, resource, ip, result 
 		lastHash = last.Hash
 	}
 
-	ts := time.Now()
-	data := fmt.Sprintf("%s:%s:%s:%s:%s:%s", userID, action, resource, ip, result, ts.Format(time.RFC3339))
-	hasher := sha256.New()
-	hasher.Write([]byte(data + lastHash))
-	newHash := fmt.Sprintf("%x", hasher.Sum(nil))
+	ts := time.Now().UTC()
+	newHash := ComputeHash(userID, action, resource, ip, result, ts, lastHash)
 
 	seq, err := s.nextSeq(ctx, "audit_logs")
 	if err != nil {
@@ -86,6 +144,32 @@ func (s *Service) Log(ctx context.Context, userID, action, resource, ip, result 
 	}
 	return nil
 }
+
+// VerifyChain fetches up to `limit` most recent audit entries and verifies their cryptographic chain.
+func (s *Service) VerifyChain(ctx context.Context, limit int64) (*ChainVerification, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	opts := options.Find().SetSort(bson.D{{Key: "id", Value: -1}}).SetLimit(limit)
+	cur, err := s.col().Find(ctx, bson.M{}, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+
+	desc := []*AuditLog{}
+	if err := cur.All(ctx, &desc); err != nil {
+		return nil, err
+	}
+	// Reverse to ascending order (oldest -> newest) for chain verification.
+	asc := make([]*AuditLog, len(desc))
+	for i := range desc {
+		asc[i] = desc[len(desc)-1-i]
+	}
+	res := VerifyEntries(asc)
+	return &res, nil
+}
+
 
 // List returns audit log entries matching the optional search/action
 // filters. When pg is nil, the old fixed cap of 100 most-recent entries is

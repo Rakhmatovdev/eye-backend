@@ -1,6 +1,7 @@
 package cases
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,88 @@ func TestBuildCaseReportMarkdown_IncludesAllSections(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Fatalf("expected markdown to contain %q, got:\n%s", want, md)
 		}
+	}
+}
+
+func caseReportFixture() (*Case, []reportEntitySummary, []reportTimelineItem, []reportCaseAlert) {
+	c := &Case{
+		ID: "case-1", Title: "Silk Road Investigation", Status: "open", Priority: "high",
+		Classification: "confidential", OwnerID: "analyst-1", Description: "Tracking shell company activity.",
+		CreatedAt: time.Now(),
+	}
+	ents := []reportEntitySummary{
+		{ID: "ent-001", Label: "Alisher Karimov", Type: "person", Classification: "confidential", Summary: "risk score 78"},
+	}
+	now := time.Now()
+	timeline := []reportTimelineItem{
+		{EntityID: "ent-001", EntityLabel: "Alisher Karimov", Timestamp: now.Add(-time.Hour), Title: "Border Crossing", Description: "Crossed at Dostuk", Type: "border"},
+		{EntityID: "ent-001", EntityLabel: "Alisher Karimov", Timestamp: now.Add(-2 * time.Hour), Title: "Departed Tashkent", Description: "Flight UZ-204", Type: "travel"},
+	}
+	alerts := []reportCaseAlert{
+		{EntityLabel: "Alisher Karimov", RuleName: "High risk entity", Severity: "high", Title: "High risk entity", Acknowledged: true, CreatedAt: now},
+	}
+	return c, ents, timeline, alerts
+}
+
+func TestBuildCaseReportPDF_ProducesValidPDF(t *testing.T) {
+	c, ents, timeline, alerts := caseReportFixture()
+
+	data, err := BuildCaseReportPDF(c, ents, timeline, alerts)
+	if err != nil {
+		t.Fatalf("BuildCaseReportPDF returned error: %v", err)
+	}
+	if !bytes.HasPrefix(data, []byte("%PDF-")) {
+		t.Fatalf("expected output to start with the PDF magic header")
+	}
+	if len(data) < 200 {
+		t.Fatalf("expected a non-trivial PDF, got only %d bytes", len(data))
+	}
+}
+
+func TestBuildCaseReportPDF_EmptySectionsDontPanic(t *testing.T) {
+	c := &Case{ID: "case-x", Title: "Empty Case", Status: "open", Priority: "low", Classification: "public", CreatedAt: time.Now()}
+
+	if _, err := BuildCaseReportPDF(c, nil, nil, nil); err != nil {
+		t.Fatalf("BuildCaseReportPDF returned error on empty sections: %v", err)
+	}
+}
+
+func TestBuildCaseReportCSV_IncludesAllSections(t *testing.T) {
+	c, ents, timeline, alerts := caseReportFixture()
+
+	var buf bytes.Buffer
+	if err := BuildCaseReportCSV(&buf, c, ents, timeline, alerts); err != nil {
+		t.Fatalf("BuildCaseReportCSV returned error: %v", err)
+	}
+	csv := buf.String()
+
+	for _, want := range []string{
+		"CASE DOSSIER",
+		"case-1",
+		"Silk Road Investigation",
+		"LINKED ENTITIES",
+		"Alisher Karimov",
+		"TIMELINE",
+		"Border Crossing",
+		"Departed Tashkent",
+		"ALERTS",
+		"High risk entity",
+	} {
+		if !strings.Contains(csv, want) {
+			t.Fatalf("expected CSV to contain %q, got:\n%s", want, csv)
+		}
+	}
+}
+
+func TestBuildCaseReportCSV_EmptySectionsDontPanic(t *testing.T) {
+	c := &Case{ID: "case-x", Title: "Empty Case", Status: "open", Priority: "low", Classification: "public", CreatedAt: time.Now()}
+
+	var buf bytes.Buffer
+	if err := BuildCaseReportCSV(&buf, c, nil, nil, nil); err != nil {
+		t.Fatalf("BuildCaseReportCSV returned error on empty sections: %v", err)
+	}
+	if !strings.Contains(buf.String(), "CASE DOSSIER") {
+		t.Fatalf("expected CSV header section, got:\n%s", buf.String())
 	}
 }
 

@@ -1,7 +1,7 @@
 package audit
 
 import (
-	"encoding/csv"
+	"intelligence-platform/pkg/csvsafe"
 	"net/http"
 	"strconv"
 	"time"
@@ -54,7 +54,7 @@ func (h *Handler) Export(c *gin.Context) {
 	c.Header("Content-Disposition", "attachment; filename=audit_logs.csv")
 	c.Header("Content-Type", "text/csv")
 
-	writer := csv.NewWriter(c.Writer)
+	writer := csvsafe.NewWriter(c.Writer)
 	defer writer.Flush()
 
 	writer.Write([]string{"ID", "User ID", "Action", "Resource", "IP Address", "Result", "Hash", "Timestamp"})
@@ -71,3 +71,23 @@ func (h *Handler) Export(c *gin.Context) {
 		})
 	}
 }
+
+// Verify godoc - GET /api/v1/audit/verify?limit=
+func (h *Handler) Verify(c *gin.Context) {
+	limit := int64(500)
+	if raw := c.Query("limit"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			errors.FailMsg(c, http.StatusBadRequest, "limit must be between 1 and 1000")
+			return
+		}
+		limit = parsed
+	}
+	res, err := h.svc.VerifyChain(c.Request.Context(), limit)
+	if err != nil {
+		errors.FailMsg(c, http.StatusInternalServerError, "failed to verify audit chain")
+		return
+	}
+	errors.OK(c, res)
+}
+

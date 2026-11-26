@@ -27,12 +27,16 @@ type LoginRequest struct {
 	OTP      string `json:"otp"` // required only when the account has MFA enabled
 }
 
-// LoginResponse is returned on successful login. When MFARequired is true the
-// caller must resubmit with a valid OTP; the token fields are then empty.
+// LoginResponse is returned on successful login/refresh. When MFARequired is
+// true the caller must resubmit with a valid OTP; the token fields are then
+// empty. AccessToken/RefreshToken/ExpiresIn are deliberately excluded from
+// the JSON response (json:"-") — the handler sets them as HttpOnly cookies
+// instead (see SetAuthCookies in handler.go) rather than returning them in
+// the body, where they'd be readable by any script on the page (XSS).
 type LoginResponse struct {
-	AccessToken  string `json:"access_token,omitempty"`
-	RefreshToken string `json:"refresh_token,omitempty"`
-	ExpiresIn    int    `json:"expires_in,omitempty"` // seconds
+	AccessToken  string `json:"-"`
+	RefreshToken string `json:"-"`
+	ExpiresIn    int    `json:"-"`
 	MFARequired  bool   `json:"mfa_required,omitempty"`
 	User         *User  `json:"user,omitempty"`
 }
@@ -46,11 +50,6 @@ type MFAEnrollResponse struct {
 // MFAVerifyRequest is the body for MFA verify/disable.
 type MFAVerifyRequest struct {
 	OTP string `json:"otp" binding:"required"`
-}
-
-// RefreshRequest is the body for POST /auth/refresh.
-type RefreshRequest struct {
-	RefreshToken string `json:"refresh_token" binding:"required"`
 }
 
 // ChangePasswordRequest is the body for POST /auth/change-password.
@@ -82,8 +81,42 @@ type ResetPasswordRequest struct {
 	NewPassword string `json:"new_password" binding:"required,min=8"`
 }
 
-// TokenPair holds both access and refresh tokens.
+// TokenPair holds both access and refresh tokens plus the session ID
+// embedded in both — the caller uses SessionID to create/update the
+// corresponding sessions collection row.
 type TokenPair struct {
 	AccessToken  string
 	RefreshToken string
+	SessionID    string
+}
+
+// session is one logged-in device/browser for a user — the stored
+// counterpart of a single access+refresh token pair. Unlike the old
+// single-document-per-user refresh_tokens collection this replaces, a user
+// can have any number of these at once (one per device), each independently
+// revocable. TokenHash (not the raw refresh token) is what's compared on
+// refresh — same reasoning as passwordResetToken's TokenHash in service.go:
+// a DB read alone shouldn't hand over a directly-usable credential.
+type session struct {
+	ID          string    `bson:"_id"`
+	UserID      string    `bson:"user_id"`
+	TokenHash   string    `bson:"token_hash"`
+	DeviceLabel string    `bson:"device_label"`
+	IP          string    `bson:"ip"`
+	CreatedAt   time.Time `bson:"created_at"`
+	LastUsedAt  time.Time `bson:"last_used_at"`
+	ExpiresAt   time.Time `bson:"expires_at"`
+}
+
+// SessionInfo is the API-facing view of a session — no TokenHash, and
+// IsCurrent flags whichever session the requesting access token itself
+// belongs to (so the UI can disable "revoke" on the session the user is
+// looking at from, and drive a separate "log out of other devices" action).
+type SessionInfo struct {
+	ID          string    `json:"id"`
+	DeviceLabel string    `json:"device_label"`
+	IP          string    `json:"ip"`
+	CreatedAt   time.Time `json:"created_at"`
+	LastUsedAt  time.Time `json:"last_used_at"`
+	IsCurrent   bool      `json:"is_current"`
 }

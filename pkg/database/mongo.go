@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"intelligence-platform/pkg/telemetry"
 	"time"
 
 	"go.mongodb.org/mongo-driver/mongo"
@@ -18,10 +19,13 @@ func NewMongoDatabase(ctx context.Context, uri, dbName string, log *zap.Logger) 
 
 	opts := options.Client().
 		ApplyURI(uri).
-		SetMaxPoolSize(25).
-		SetMinPoolSize(5).
+		SetMaxPoolSize(100).
+		SetMinPoolSize(10).
+		SetMaxConnIdleTime(5 * time.Minute).
+		SetConnectTimeout(10 * time.Second).
 		SetServerSelectionTimeout(15 * time.Second).
 		SetAppName("intelligence-platform")
+	opts.SetMonitor(telemetry.MongoMonitor())
 
 	client, err := mongo.Connect(connectCtx, opts)
 	if err != nil {

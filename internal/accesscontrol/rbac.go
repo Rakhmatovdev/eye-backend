@@ -60,8 +60,31 @@ func (s *RBACService) userRoles() *mongo.Collection       { return s.db.Collecti
 func (s *RBACService) HasPermission(ctx context.Context, userID, resource, action string) (bool, error) {
 	// roles assigned to the user
 	roleIDs, err := s.distinctStrings(ctx, s.userRoles(), "role_id", bson.M{"user_id": userID})
-	if err != nil || len(roleIDs) == 0 {
+	if err != nil {
 		return false, err
+	}
+	// User management stores the primary role on users.role. Older accounts
+	// have no user_roles rows, so resolve that role only when there are no
+	// explicit assignments. Never restore primary-role permissions on top of
+	// an intentionally restricted explicit assignment.
+	if len(roleIDs) == 0 {
+		var user struct {
+			Role   string `bson:"role"`
+			Status string `bson:"status"`
+		}
+		if err := s.db.Collection("users").FindOne(ctx, bson.M{"_id": userID}).Decode(&user); err != nil {
+			if err == mongo.ErrNoDocuments {
+				return false, nil
+			}
+			return false, err
+		}
+		if user.Status != "active" || user.Role == "" {
+			return false, nil
+		}
+		roleIDs, err = s.distinctStrings(ctx, s.roles(), "_id", bson.M{"name": user.Role})
+		if err != nil || len(roleIDs) == 0 {
+			return false, err
+		}
 	}
 
 	// permissions granted to those roles

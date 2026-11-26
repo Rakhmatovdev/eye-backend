@@ -83,9 +83,15 @@ pagination; when both params are omitted they return every match with no
 
 ## Data model (collections)
 `users`, `refresh_tokens` (TTL), `audit_logs` (+ `counters`), `entities`,
-`relationships`, `cases`, `case_entities`, `security_incidents`,
+`relationships`, `cases`, `case_entities`, `case_work_items` (assigned analyst tasks and review history), `security_incidents`,
 `vulnerabilities`, `blocklist`, `remote_agents`, `agent_commands`, `ai_chats`,
+`saved_searches` (private per-user filters; unique case-insensitive name per user),
+`project_members` (unique project/user pair with viewer, analyst, or reviewer role),
 plus RBAC: `roles`, `permissions`, `role_permissions`, `user_roles`.
+
+Project membership limits project and case access. Classification clearance is
+`public=0`, `internal=1`, `confidential=3`, `secret=5`; global entity records
+remain a shared corpus filtered by clearance rather than project membership.
 
 ## Docker
 ```bash

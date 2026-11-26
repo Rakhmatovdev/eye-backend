@@ -6,6 +6,7 @@
 # Build output
 bin/
 tmp/
+.runtime/
 *.exe
 
 # Go

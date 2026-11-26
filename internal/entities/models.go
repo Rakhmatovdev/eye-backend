@@ -1,6 +1,11 @@
 package entities
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+var ErrInvalidRelationshipEvidence = errors.New("invalid relationship evidence or confidence")
 
 type Entity struct {
 	ID             string                 `json:"id" bson:"_id"`
@@ -13,12 +18,17 @@ type Entity struct {
 }
 
 type Relationship struct {
-	ID           string                 `json:"id" bson:"_id"`
-	EntityIDFrom string                 `json:"entity_id_from" bson:"entity_id_from"`
-	EntityIDTo   string                 `json:"entity_id_to" bson:"entity_id_to"`
-	Type         string                 `json:"type" bson:"type"`
-	Properties   map[string]interface{} `json:"properties" bson:"properties"`
-	CreatedAt    time.Time              `json:"created_at" bson:"created_at"`
+	ID             string                 `json:"id" bson:"_id"`
+	EntityIDFrom   string                 `json:"entity_id_from" bson:"entity_id_from"`
+	EntityIDTo     string                 `json:"entity_id_to" bson:"entity_id_to"`
+	Type           string                 `json:"type" bson:"type"`
+	EvidenceSource string                 `json:"evidence_source,omitempty" bson:"evidence_source,omitempty"`
+	EvidenceIDs    []string               `json:"evidence_ids,omitempty" bson:"evidence_ids,omitempty"`
+	Confidence     *float64               `json:"confidence,omitempty" bson:"confidence,omitempty"`
+	ValidFrom      *time.Time             `json:"valid_from,omitempty" bson:"valid_from,omitempty"`
+	ValidTo        *time.Time             `json:"valid_to,omitempty" bson:"valid_to,omitempty"`
+	Properties     map[string]interface{} `json:"properties" bson:"properties"`
+	CreatedAt      time.Time              `json:"created_at" bson:"created_at"`
 }
 
 type CreateEntityRequest struct {
@@ -40,10 +50,15 @@ type UpdateEntityRequest struct {
 }
 
 type CreateRelationshipRequest struct {
-	EntityIDFrom string                 `json:"entity_id_from" binding:"required"`
-	EntityIDTo   string                 `json:"entity_id_to" binding:"required"`
-	Type         string                 `json:"type" binding:"required"`
-	Properties   map[string]interface{} `json:"properties"`
+	EntityIDFrom   string                 `json:"entity_id_from" binding:"required"`
+	EntityIDTo     string                 `json:"entity_id_to" binding:"required"`
+	Type           string                 `json:"type" binding:"required"`
+	EvidenceSource string                 `json:"evidence_source"`
+	EvidenceIDs    []string               `json:"evidence_ids"`
+	Confidence     *float64               `json:"confidence"`
+	ValidFrom      *time.Time             `json:"valid_from"`
+	ValidTo        *time.Time             `json:"valid_to"`
+	Properties     map[string]interface{} `json:"properties"`
 }
 
 type ExpandRequest struct {

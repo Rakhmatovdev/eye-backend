@@ -18,6 +18,8 @@ const (
 	burstMinCount       = 3
 	burstMultiplier     = 1.5
 	highRiskScoreThresh = 80.0
+	outlierZThreshold   = 2.0 // ~97.5th percentile of a normal distribution
+	outlierMinSample    = 5   // below this, mean/stddev aren't meaningful
 )
 
 type Service struct {
@@ -63,7 +65,7 @@ func (s *Service) DetectPatterns(ctx context.Context) ([]Pattern, error) {
 	highRisk := map[string]bool{}
 	for _, e := range ents {
 		labels[e.id] = e.label
-		if e.riskScore >= highRiskScoreThresh {
+		if e.hasRiskScore && e.riskScore >= highRiskScoreThresh {
 			highRisk[e.id] = true
 		}
 	}
@@ -87,6 +89,12 @@ func (s *Service) DetectPatterns(ctx context.Context) ([]Pattern, error) {
 		activity = append(activity, ActivityRow{EntityID: e.entityID, Timestamp: e.timestamp})
 	}
 	all = append(all, DetectBurstActivity(activity, now, burstMinCount, burstMultiplier, labels)...)
+
+	statRows := make([]StatRow, 0, len(ents))
+	for _, e := range ents {
+		statRows = append(statRows, StatRow{EntityID: e.id, Label: e.label, Value: e.riskScore, HasValue: e.hasRiskScore})
+	}
+	all = append(all, DetectStatisticalOutliers(statRows, outlierZThreshold, outlierMinSample)...)
 
 	for i := range all {
 		all[i].ID = "pat-" + uuid.New().String()[:8]
@@ -143,9 +151,10 @@ func (s *Service) fetchRelationships(ctx context.Context) ([]relRow, error) {
 }
 
 type entityRow struct {
-	id        string
-	label     string
-	riskScore float64
+	id           string
+	label        string
+	riskScore    float64
+	hasRiskScore bool
 }
 
 func (s *Service) fetchEntities(ctx context.Context) ([]entityRow, error) {
@@ -164,8 +173,8 @@ func (s *Service) fetchEntities(ctx context.Context) ([]entityRow, error) {
 	}
 	out := make([]entityRow, 0, len(rows))
 	for _, r := range rows {
-		score, _ := toFloat64(r.Properties["risk_score"])
-		out = append(out, entityRow{id: r.ID, label: resolveLabel(r.Properties), riskScore: score})
+		score, hasScore := toFloat64(r.Properties["risk_score"])
+		out = append(out, entityRow{id: r.ID, label: resolveLabel(r.Properties), riskScore: score, hasRiskScore: hasScore})
 	}
 	return out, nil
 }

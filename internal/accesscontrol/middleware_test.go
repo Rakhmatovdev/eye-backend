@@ -52,3 +52,24 @@ func TestRequirePermission_Unauthorized(t *testing.T) {
 		t.Fatalf("expected 401, got %d", w.Code)
 	}
 }
+
+func TestCorePermission_ReadOnlyCaseRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		route  string
+		res    string
+		act    string
+	}{
+		{http.MethodPut, "/api/v1/cases/:id/brief-analytics/:briefId/monitoring", "cases", "read"},
+		{http.MethodPost, "/api/v1/cases/:id/brief-analytics/:briefId/capture", "cases", "read"},
+		{http.MethodPut, "/api/v1/cases/:id/data-quality/monitoring", "cases", "read"},
+		{http.MethodPost, "/api/v1/cases/:id/brief-versions/compare", "cases", "read"},
+		{http.MethodPut, "/api/v1/cases/:id/data-quality/issues/:issueId", "cases", "write"},
+	} {
+		res, act := corePermission(tc.method, tc.route)
+		if res != tc.res || act != tc.act {
+			t.Fatalf("%s %s -> (%q, %q), want (%q, %q)", tc.method, tc.route, res, act, tc.res, tc.act)
+		}
+	}
+}
+

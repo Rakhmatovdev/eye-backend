@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	mw "intelligence-platform/pkg/middleware"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
@@ -26,9 +28,33 @@ var threatTemplates = []map[string]interface{}{
 	{"indicator": "172.16.0.44", "type": "ip", "severity": "medium", "source": "Internal DLP", "description": "API key exceeded data export volume threshold", "tags": []string{"exfiltration"}},
 }
 
+// allowedWSOrigins/allowPrivateWSOrigins back CheckOrigin below, set once at
+// startup via ConfigureOrigins (cmd/api/main.go). Now that auth rides on an
+// implicitly-attached cookie (WSAuth reads it from the upgrade request, see
+// pkg/middleware/auth.go) rather than an explicit `?token=` the caller had to
+// already possess, an open CheckOrigin would let any site open an
+// authenticated WebSocket to a logged-in user's session — this must reuse
+// the same allowlist as CORS/CSRF so the three can't drift apart.
+var (
+	allowedWSOrigins      []string
+	allowPrivateWSOrigins bool
+)
+
+// ConfigureOrigins sets the origin allowlist CheckOrigin validates against.
+// Call once at startup, before the server starts accepting connections.
+func ConfigureOrigins(allowedOrigins []string, allowPrivateNetworks bool) {
+	allowedWSOrigins = allowedOrigins
+	allowPrivateWSOrigins = allowPrivateNetworks
+}
+
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
-		return true
+		// Browsers always send Origin on a WS upgrade handshake (unlike a
+		// plain GET, there's no same-origin exemption), so failing closed
+		// here — same posture as the CSRF Origin check — costs nothing for
+		// legitimate browser clients.
+		origin := r.Header.Get("Origin")
+		return origin != "" && mw.IsAllowedOrigin(origin, allowedWSOrigins, allowPrivateWSOrigins)
 	},
 }
 
@@ -104,11 +130,11 @@ func (h *Hub) startSimulation() {
 			msg := map[string]interface{}{
 				"type": "monitoring",
 				"data": map[string]interface{}{
-					"timestamp":           time.Now().Format(time.RFC3339),
-					"cpu_usage":           40.0 + (time.Now().Sub(time.Now().Add(-1*time.Minute)).Seconds()),
-					"memory_usage":        55.4,
-					"active_connections":  len(h.Clients),
-					"api_requests":        25 + int(time.Now().Unix()%20),
+					"timestamp":          time.Now().Format(time.RFC3339),
+					"cpu_usage":          40.0 + (time.Now().Sub(time.Now().Add(-1 * time.Minute)).Seconds()),
+					"memory_usage":       55.4,
+					"active_connections": len(h.Clients),
+					"api_requests":       25 + int(time.Now().Unix()%20),
 				},
 			}
 			h.broadcastIfConnected(msg)

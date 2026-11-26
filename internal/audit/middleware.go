@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"strings"
+	"time"
 
 	"intelligence-platform/pkg/middleware"
 
@@ -39,7 +40,10 @@ func Middleware(svc *Service) gin.HandlerFunc {
 			resource = c.Request.URL.Path
 		}
 
-		// Durable write on a detached context so a cancelled request still records.
-		_ = svc.Log(context.Background(), userID, strings.ToLower(c.Request.Method), resource, c.ClientIP(), result)
+		// Durable write on a detached context with a bounded deadline so a cancelled request still records without hanging indefinitely.
+		logCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = svc.Log(logCtx, userID, strings.ToLower(c.Request.Method), resource, c.ClientIP(), result)
 	}
 }
+

@@ -100,6 +100,17 @@ func topDegrees(degrees map[string]int, n int) []struct {
 
 // CommonNeighbors returns the entities directly connected to both a and b.
 func (s *Service) CommonNeighbors(ctx context.Context, a, b string) ([]*Entity, error) {
+	return s.CommonNeighborsAccessible(ctx, a, b, 5, true)
+}
+
+func (s *Service) CommonNeighborsAccessible(ctx context.Context, a, b string, clearance int, admin bool) ([]*Entity, error) {
+	allowed, err := s.accessibleEntityIDs(ctx, clearance, admin)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed[a] || !allowed[b] {
+		return nil, nil
+	}
 	cur, err := s.relationships().Find(ctx, bson.M{})
 	if err != nil {
 		return nil, err
@@ -110,19 +121,25 @@ func (s *Service) CommonNeighbors(ctx context.Context, a, b string) ([]*Entity, 
 	if err := cur.All(ctx, &rels); err != nil {
 		return nil, err
 	}
+	visible := rels[:0]
+	for _, rel := range rels {
+		if allowed[rel.EntityIDFrom] && allowed[rel.EntityIDTo] {
+			visible = append(visible, rel)
+		}
+	}
 
-	ids := CommonNeighborIDs(rels, a, b)
+	ids := CommonNeighborIDs(visible, a, b)
 	return s.entitiesByIDs(ctx, ids)
 }
 
 // GraphStats returns the top-10 most connected entities plus overall node/edge
 // counts, for the analytics graph overview.
 func (s *Service) GraphStats(ctx context.Context) ([]DegreeInfo, int64, int64, error) {
-	totalNodes, err := s.entities().CountDocuments(ctx, bson.M{})
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	totalEdges, err := s.relationships().CountDocuments(ctx, bson.M{})
+	return s.GraphStatsAccessible(ctx, 5, true)
+}
+
+func (s *Service) GraphStatsAccessible(ctx context.Context, clearance int, admin bool) ([]DegreeInfo, int64, int64, error) {
+	allowed, err := s.accessibleEntityIDs(ctx, clearance, admin)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -137,6 +154,15 @@ func (s *Service) GraphStats(ctx context.Context) ([]DegreeInfo, int64, int64, e
 	if err := cur.All(ctx, &rels); err != nil {
 		return nil, 0, 0, err
 	}
+	visible := rels[:0]
+	for _, rel := range rels {
+		if allowed[rel.EntityIDFrom] && allowed[rel.EntityIDTo] {
+			visible = append(visible, rel)
+		}
+	}
+	rels = visible
+	totalEdges := int64(len(rels))
+	totalNodes := int64(len(allowed))
 
 	degrees := DegreeCounts(rels)
 	top := topDegrees(degrees, 10)

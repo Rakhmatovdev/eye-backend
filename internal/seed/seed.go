@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"intelligence-platform/internal/alerts"
+	"intelligence-platform/internal/entities"
+	"intelligence-platform/internal/pentest"
 	"intelligence-platform/pkg/crypto"
 	mw "intelligence-platform/pkg/middleware"
 
@@ -58,6 +60,12 @@ func resolveAdminPassword(override string) string {
 
 // Run ensures indexes and seed data exist.
 func Run(ctx context.Context, db *mongo.Database, log *zap.Logger, cfg Config) error {
+	if err := entities.EnsureMergeIndexes(ctx, db); err != nil {
+		return err
+	}
+	if err := ensureProjectMemberIndexes(ctx, db); err != nil {
+		return err
+	}
 	if err := ensureIndexes(ctx, db); err != nil {
 		log.Warn("failed to create some indexes", zap.Error(err))
 	}
@@ -100,7 +108,25 @@ func Run(ctx context.Context, db *mongo.Database, log *zap.Logger, cfg Config) e
 	if err := seedAlerts(ctx, db, log); err != nil {
 		return err
 	}
+	if err := pentest.EnsureIndexes(ctx, db); err != nil {
+		log.Warn("failed to create some pentest indexes", zap.Error(err))
+	}
+	if err := seedPentestScans(ctx, db, log); err != nil {
+		return err
+	}
 	return nil
+}
+
+func ensureProjectMemberIndexes(ctx context.Context, db *mongo.Database) error {
+	if _, err := db.Collection("project_members").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "user_id", Value: 1}}, Options: options.Index().SetUnique(true),
+	}); err != nil {
+		return err
+	}
+	_, err := db.Collection("project_members").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "project_id", Value: 1}},
+	})
+	return err
 }
 
 func ensureIndexes(ctx context.Context, db *mongo.Database) error {
@@ -110,10 +136,17 @@ func ensureIndexes(ctx context.Context, db *mongo.Database) error {
 	}); err != nil {
 		return err
 	}
-	// TTL index: refresh tokens auto-expire at their expires_at instant.
-	if _, err := db.Collection("refresh_tokens").Indexes().CreateOne(ctx, mongo.IndexModel{
+	// TTL index: sessions (one per logged-in device — internal/auth) auto-expire
+	// at their expires_at instant, same as the refresh token they represent.
+	if _, err := db.Collection("sessions").Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "expires_at", Value: 1}},
 		Options: options.Index().SetExpireAfterSeconds(0),
+	}); err != nil {
+		return err
+	}
+	// Non-unique index: ListSessions/RevokeOtherSessions filter by user_id.
+	if _, err := db.Collection("sessions").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "user_id", Value: 1}},
 	}); err != nil {
 		return err
 	}
@@ -132,6 +165,16 @@ func ensureIndexes(ctx context.Context, db *mongo.Database) error {
 	if _, err := db.Collection("case_entities").Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "case_id", Value: 1}, {Key: "entity_id", Value: 1}},
 		Options: options.Index().SetUnique(true),
+	}); err != nil {
+		return err
+	}
+	if _, err := db.Collection("cases").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "project_id", Value: 1}},
+	}); err != nil {
+		return err
+	}
+	if _, err := db.Collection("case_work_items").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "case_id", Value: 1}, {Key: "created_at", Value: -1}},
 	}); err != nil {
 		return err
 	}
@@ -691,12 +734,13 @@ func seedEvents(ctx context.Context, db *mongo.Database, log *zap.Logger) error 
 // seedAlerts inserts the watchlist + alert-rule engine's starter data: two
 // watchlisted entities (ent-009, linked to hostile threat track t-001, and
 // ent-011, a terrorism-finance target), and one enabled rule per type
-// (watchlist_detection, threat_class, risk_threshold — see internal/alerts).
-// A handful of pre-acknowledged sample alerts give the Alerts view some
-// history immediately; the background evaluator (started in cmd/api/main.go)
-// generates further, unacknowledged alerts naturally on its first tick from
-// the rest of the live data (e.g. other high-risk entities matching the
-// risk_threshold rule). Idempotent — only runs when alert_rules is empty.
+// (watchlist_detection, threat_class, risk_threshold, audit_anomaly — see
+// internal/alerts). A handful of pre-acknowledged sample alerts give the
+// Alerts view some history immediately; the background evaluator (started in
+// cmd/api/main.go) generates further, unacknowledged alerts naturally on its
+// first tick from the rest of the live data (e.g. other high-risk entities
+// matching the risk_threshold rule, or real failed-login bursts matching
+// audit_anomaly). Idempotent — only runs when alert_rules is empty.
 func seedAlerts(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
 	rulesCol := db.Collection("alert_rules")
 	if n, _ := rulesCol.CountDocuments(ctx, bson.M{}); n > 0 {
@@ -711,6 +755,8 @@ func seedAlerts(ctx context.Context, db *mongo.Database, log *zap.Logger) error 
 			"enabled": true, "severity": "critical", "params": bson.M{"classes": []string{"hostile"}}, "created_at": now},
 		bson.M{"_id": "rule-seed-risk", "name": "High Risk Entity (>=80)", "type": "risk_threshold",
 			"enabled": true, "severity": "medium", "params": bson.M{"min_score": 80}, "created_at": now},
+		bson.M{"_id": "rule-seed-audit-anomaly", "name": "Repeated Failed Requests", "type": "audit_anomaly",
+			"enabled": true, "severity": "high", "params": bson.M{"window_minutes": 5, "threshold": 3}, "created_at": now},
 	}
 	if _, err := rulesCol.InsertMany(ctx, rules); err != nil {
 		return err
@@ -719,10 +765,10 @@ func seedAlerts(ctx context.Context, db *mongo.Database, log *zap.Logger) error 
 	watchlistCol := db.Collection("watchlist")
 	watchlistDocs := []interface{}{
 		bson.M{"_id": "wl-seed-001", "entity_id": "ent-009", "entity_label": "Timur Umarov",
-			"note": "High-priority narcotics target; linked to hostile convoy track HOSTILE-01 (t-001).",
+			"note":       "High-priority narcotics target; linked to hostile convoy track HOSTILE-01 (t-001).",
 			"created_by": "admin@platform.io", "created_at": now.Add(-6 * 24 * time.Hour)},
 		bson.M{"_id": "wl-seed-002", "entity_id": "ent-011", "entity_label": "Hassan Al-Rashidi",
-			"note": "Terrorism-finance nexus; frequent Tashkent visits flagged by border control.",
+			"note":       "Terrorism-finance nexus; frequent Tashkent visits flagged by border control.",
 			"created_by": "admin@platform.io", "created_at": now.Add(-3 * 24 * time.Hour)},
 	}
 	if _, err := watchlistCol.InsertMany(ctx, watchlistDocs); err != nil {
@@ -736,17 +782,17 @@ func seedAlerts(ctx context.Context, db *mongo.Database, log *zap.Logger) error 
 	sampleAlerts := []interface{}{
 		bson.M{"_id": "alert-seed-001", "rule_id": "rule-seed-watchlist", "rule_name": "Watchlist Sensor Hit",
 			"severity": "high", "title": "Watchlisted entity detected",
-			"message": "Timur Umarov, who is on the watchlist, was picked up by a sensor.",
+			"message":   "Timur Umarov, who is on the watchlist, was picked up by a sensor.",
 			"entity_id": "ent-009", "detection_id": "det-016", "subject_key": "rule-seed-watchlist|detection|det-016",
 			"acknowledged": true, "ack_by": "analyst@platform.io", "ack_at": ackAt1, "created_at": now.Add(-2 * time.Hour)},
 		bson.M{"_id": "alert-seed-002", "rule_id": "rule-seed-threat", "rule_name": "Hostile Threat Classification",
 			"severity": "critical", "title": "Threat classification match",
-			"message": "Track HOSTILE-01 (convoy) is classified \"hostile\", matching this rule's watched classes.",
+			"message":   "Track HOSTILE-01 (convoy) is classified \"hostile\", matching this rule's watched classes.",
 			"entity_id": "ent-009", "threat_id": "t-001", "subject_key": "rule-seed-threat|threat|t-001",
 			"acknowledged": true, "ack_by": "admin@platform.io", "ack_at": ackAt2, "created_at": now.Add(-3 * time.Hour)},
 		bson.M{"_id": "alert-seed-003", "rule_id": "rule-seed-risk", "rule_name": "High Risk Entity (>=80)",
 			"severity": "medium", "title": "High risk entity",
-			"message": "Timur Umarov has a risk score of 93, at or above the rule threshold of 80.",
+			"message":   "Timur Umarov has a risk score of 93, at or above the rule threshold of 80.",
 			"entity_id": "ent-009", "subject_key": "rule-seed-risk|entity|ent-009",
 			"acknowledged": true, "ack_by": "analyst@platform.io", "ack_at": ackAt3, "created_at": now.Add(-4 * time.Hour)},
 	}
@@ -756,5 +802,90 @@ func seedAlerts(ctx context.Context, db *mongo.Database, log *zap.Logger) error 
 
 	log.Info("seeded alert rules + watchlist + sample alerts",
 		zap.Int("rules", len(rules)), zap.Int("watchlist", len(watchlistDocs)), zap.Int("sample_alerts", len(sampleAlerts)))
+	return nil
+}
+
+// seedPentestScans seeds two already-completed engagements so the pentest
+// dashboard isn't empty before the background scanner (internal/pentest's
+// StartScanner) has had time to run one itself. Findings are pulled from the
+// module's own fixed Catalog by title (rather than duplicating the finding
+// text here) so seed data and live-generated data never drift apart.
+func seedPentestScans(ctx context.Context, db *mongo.Database, log *zap.Logger) error {
+	scansCol := db.Collection("pentest_scans")
+	if n, _ := scansCol.CountDocuments(ctx, bson.M{}); n > 0 {
+		return nil
+	}
+	now := time.Now()
+
+	byTitle := map[string]pentest.FindingTemplate{}
+	for _, t := range pentest.Catalog {
+		byTitle[t.Title] = t
+	}
+	mkFinding := func(id, scanID, title string, discoveredAt time.Time) (bson.M, bool) {
+		t, ok := byTitle[title]
+		if !ok {
+			return nil, false
+		}
+		return bson.M{
+			"_id": id, "scan_id": scanID, "title": t.Title, "category": t.Category, "severity": t.Severity,
+			"cvss_score": t.CVSSScore, "target_asset": t.TargetAsset, "description": t.Description,
+			"evidence": t.Evidence, "remediation": t.Remediation, "status": t.Status, "discovered_at": discoveredAt,
+		}, true
+	}
+
+	scan1At := now.Add(-25 * time.Hour)
+	scan2At := now.Add(-2 * time.Hour)
+
+	type findingPick struct {
+		id, scanID, title string
+		at                time.Time
+	}
+	picks := []findingPick{
+		{"find-seed-001", "scan-seed-001", "IDOR on GET /users/:id (historical)", scan1At},
+		{"find-seed-002", "scan-seed-001", "Regex injection in audit log search (historical)", scan1At},
+		{"find-seed-003", "scan-seed-001", "Rate limiter state not shared across instances", scan1At},
+		{"find-seed-004", "scan-seed-001", "No CI job runs `docker build`", scan1At},
+		{"find-seed-005", "scan-seed-002", "Access token stored in localStorage", scan2At},
+		{"find-seed-006", "scan-seed-002", "WebSocket endpoint reachable without auth (historical)", scan2At},
+		{"find-seed-007", "scan-seed-002", "Seeded demo credentials present outside production guard", scan2At},
+	}
+
+	findingsByScan := map[string]int{}
+	openByScan := map[string][]*pentest.Finding{}
+	var findingDocs []interface{}
+	for _, p := range picks {
+		t, ok := byTitle[p.title]
+		doc, _ := mkFinding(p.id, p.scanID, p.title, p.at)
+		if !ok {
+			continue
+		}
+		findingDocs = append(findingDocs, doc)
+		findingsByScan[p.scanID]++
+		if t.Status == "open" {
+			openByScan[p.scanID] = append(openByScan[p.scanID], &pentest.Finding{Severity: t.Severity})
+		}
+	}
+	riskScore := func(scanID string) int { return 100 - pentest.ComputePostureScore(openByScan[scanID]) }
+
+	scans := []interface{}{
+		bson.M{"_id": "scan-seed-001", "name": "API Gateway Sweep", "scan_type": "api",
+			"target_scope": "Ko'z API Gateway (/api/v1/*)", "status": "completed", "requested_by": "admin@platform.io",
+			"risk_score": riskScore("scan-seed-001"), "findings_count": findingsByScan["scan-seed-001"],
+			"started_at": now.Add(-26 * time.Hour), "completed_at": scan1At, "created_at": now.Add(-26 * time.Hour)},
+		bson.M{"_id": "scan-seed-002", "name": "Auth Flow Assessment", "scan_type": "web",
+			"target_scope": "Auth Service (login, MFA, password reset)", "status": "completed", "requested_by": "admin@platform.io",
+			"risk_score": riskScore("scan-seed-002"), "findings_count": findingsByScan["scan-seed-002"],
+			"started_at": now.Add(-3 * time.Hour), "completed_at": scan2At, "created_at": now.Add(-3 * time.Hour)},
+	}
+	if _, err := scansCol.InsertMany(ctx, scans); err != nil {
+		return err
+	}
+	if len(findingDocs) > 0 {
+		if _, err := db.Collection("pentest_findings").InsertMany(ctx, findingDocs); err != nil {
+			return err
+		}
+	}
+
+	log.Info("seeded pentest scans + findings", zap.Int("scans", len(scans)), zap.Int("findings", len(findingDocs)))
 	return nil
 }

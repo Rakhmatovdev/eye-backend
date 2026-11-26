@@ -1,7 +1,10 @@
 .git
 .gitignore
 .env
-.env.example
+.env.*
+.runtime/
+var/backups/
+*.log
 README.md
 *.md
 *.exe

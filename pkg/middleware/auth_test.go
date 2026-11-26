@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"context"
+	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +16,20 @@ import (
 // issues, without pulling in the auth package (would be an import cycle).
 func signTestToken(t *testing.T, secret string, claims Claims) string {
 	t.Helper()
+	if claims.UserID != "" {
+		if claims.Subject == "" {
+			claims.Subject = claims.UserID
+		}
+		if claims.SessionID == "" {
+			claims.SessionID = "session-1"
+		}
+	}
+	if claims.Issuer == "" {
+		claims.Issuer = "intelligence-platform"
+	}
+	if claims.ExpiresAt == nil {
+		claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(15 * time.Minute))
+	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	s, err := tok.SignedString([]byte(secret))
 	if err != nil {
@@ -147,45 +163,135 @@ func TestParseToken(t *testing.T) {
 			t.Fatal("expected error for malformed token")
 		}
 	})
+
+	t.Run("rejects token without required expiry", func(t *testing.T) {
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
+			UserID: "u1", SessionID: "s1",
+			RegisteredClaims: jwt.RegisteredClaims{Subject: "u1", Issuer: "intelligence-platform"},
+		})
+		raw, err := tok.SignedString([]byte(secret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParseToken(secret, raw); err == nil {
+			t.Fatal("expected token without expiry to be rejected")
+		}
+	})
+
+	t.Run("rejects wrong issuer and incomplete identity", func(t *testing.T) {
+		for _, claims := range []Claims{
+			{UserID: "u1", SessionID: "s1", RegisteredClaims: jwt.RegisteredClaims{Subject: "u1", Issuer: "other"}},
+			{UserID: "u1", RegisteredClaims: jwt.RegisteredClaims{Subject: "u1", Issuer: "intelligence-platform"}},
+			{UserID: "u1", SessionID: "s1", RegisteredClaims: jwt.RegisteredClaims{Subject: "someone-else", Issuer: "intelligence-platform"}},
+		} {
+			claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Minute))
+			tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+			raw, err := tok.SignedString([]byte(secret))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseToken(secret, raw); err == nil {
+				t.Fatalf("expected incomplete claims to be rejected: %+v", claims)
+			}
+		}
+	})
+}
+
+type accessSessionValidatorFunc func(context.Context, *Claims) error
+
+func (fn accessSessionValidatorFunc) ValidateAccessSession(ctx context.Context, claims *Claims) error {
+	return fn(ctx, claims)
+}
+
+func TestActiveSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	validClaims := &Claims{UserID: "u1", SessionID: "s1"}
+
+	t.Run("active session passes", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		c.Set(ContextKeyClaims, validClaims)
+		ActiveSession(accessSessionValidatorFunc(func(_ context.Context, got *Claims) error {
+			if got != validClaims {
+				t.Fatal("middleware did not forward parsed claims")
+			}
+			return nil
+		}))(c)
+		if c.IsAborted() {
+			t.Fatalf("active session was rejected with %d", w.Code)
+		}
+	})
+
+	t.Run("revoked session gets 401", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		c.Set(ContextKeyClaims, validClaims)
+		ActiveSession(accessSessionValidatorFunc(func(context.Context, *Claims) error {
+			return ErrInactiveAccessSession
+		}))(c)
+		if !c.IsAborted() || w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected revoked session to get 401, got %d", w.Code)
+		}
+	})
+
+	t.Run("database error fails closed as 500", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		c.Set(ContextKeyClaims, validClaims)
+		ActiveSession(accessSessionValidatorFunc(func(context.Context, *Claims) error {
+			return stderrors.New("database unavailable")
+		}))(c)
+		if !c.IsAborted() || w.Code != http.StatusInternalServerError {
+			t.Fatalf("expected validator failure to fail closed with 500, got %d", w.Code)
+		}
+	})
 }
 
 // TestWSAuth covers the /ws query-param auth gate (§ contract: WS
 // /ws?token=<access_token>, invalid/missing token -> 401 before upgrade).
-func TestWSAuth(t *testing.T) {
+// TestAuth covers the header-based middleware's replacement: reading the
+// access token from the access_token HttpOnly cookie instead of an
+// Authorization header (see setAuthCookies in internal/auth/handler.go for
+// where it's issued).
+func TestAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const secret = "test-secret-at-least-32-characters-long"
 
-	t.Run("missing token rejected with 401", func(t *testing.T) {
+	t.Run("missing cookie rejected with 401", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/ws", nil)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
 
-		WSAuth(secret)(c)
+		Auth(secret)(c)
 
 		if !c.IsAborted() {
-			t.Fatal("expected context to be aborted when token is missing")
+			t.Fatal("expected context to be aborted when the access_token cookie is missing")
 		}
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401, got %d", w.Code)
 		}
 	})
 
-	t.Run("invalid token rejected with 401", func(t *testing.T) {
+	t.Run("invalid cookie rejected with 401", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/ws?token=garbage", nil)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		c.Request.AddCookie(&http.Cookie{Name: AccessTokenCookieName, Value: "garbage"})
 
-		WSAuth(secret)(c)
+		Auth(secret)(c)
 
 		if !c.IsAborted() {
-			t.Fatal("expected context to be aborted for an invalid token")
+			t.Fatal("expected context to be aborted for an invalid cookie")
 		}
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401, got %d", w.Code)
 		}
 	})
 
-	t.Run("valid token passes and sets context", func(t *testing.T) {
+	t.Run("valid cookie passes and sets context", func(t *testing.T) {
 		tokenStr := signTestToken(t, secret, Claims{
 			UserID: "u1",
 			Role:   "analyst",
@@ -196,12 +302,73 @@ func TestWSAuth(t *testing.T) {
 
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/ws?token="+tokenStr, nil)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		c.Request.AddCookie(&http.Cookie{Name: AccessTokenCookieName, Value: tokenStr})
+
+		Auth(secret)(c)
+
+		if c.IsAborted() {
+			t.Fatal("expected context not to be aborted for a valid cookie")
+		}
+		if GetUserID(c) != "u1" {
+			t.Fatalf("expected user id to be set on context, got %q", GetUserID(c))
+		}
+	})
+}
+
+func TestWSAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "test-secret-at-least-32-characters-long"
+
+	t.Run("missing cookie rejected with 401", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/ws", nil)
+
+		WSAuth(secret)(c)
+
+		if !c.IsAborted() {
+			t.Fatal("expected context to be aborted when the access_token cookie is missing")
+		}
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", w.Code)
+		}
+	})
+
+	t.Run("invalid cookie rejected with 401", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/ws", nil)
+		c.Request.AddCookie(&http.Cookie{Name: AccessTokenCookieName, Value: "garbage"})
+
+		WSAuth(secret)(c)
+
+		if !c.IsAborted() {
+			t.Fatal("expected context to be aborted for an invalid cookie")
+		}
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", w.Code)
+		}
+	})
+
+	t.Run("valid cookie passes and sets context", func(t *testing.T) {
+		tokenStr := signTestToken(t, secret, Claims{
+			UserID: "u1",
+			Role:   "analyst",
+			RegisteredClaims: jwt.RegisteredClaims{
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(15 * time.Minute)),
+			},
+		})
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/ws", nil)
+		c.Request.AddCookie(&http.Cookie{Name: AccessTokenCookieName, Value: tokenStr})
 
 		WSAuth(secret)(c)
 
 		if c.IsAborted() {
-			t.Fatal("expected context not to be aborted for a valid token")
+			t.Fatal("expected context not to be aborted for a valid cookie")
 		}
 		if GetUserID(c) != "u1" {
 			t.Fatalf("expected user id to be set on context, got %q", GetUserID(c))

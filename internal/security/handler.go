@@ -1,6 +1,7 @@
 package security
 
 import (
+	stderrors "errors"
 	"net/http"
 
 	"intelligence-platform/pkg/errors"
@@ -8,6 +9,7 @@ import (
 	"intelligence-platform/pkg/pagination"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type Handler struct {
@@ -69,6 +71,10 @@ func (h *Handler) ResolveIncident(c *gin.Context) {
 	id := c.Param("id")
 	err := h.svc.ResolveIncident(c.Request.Context(), id)
 	if err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.Internal(c, err)
 		return
 	}
@@ -83,6 +89,10 @@ func (h *Handler) UpdateIncidentStatus(c *gin.Context) {
 		return
 	}
 	if err := h.svc.UpdateIncidentStatus(c.Request.Context(), id, req.Status); err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.Internal(c, err)
 		return
 	}
@@ -97,6 +107,10 @@ func (h *Handler) AssignIncident(c *gin.Context) {
 		return
 	}
 	if err := h.svc.AssignIncident(c.Request.Context(), id, req.Assignee); err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.Internal(c, err)
 		return
 	}
@@ -112,6 +126,10 @@ func (h *Handler) AddToBlocklist(c *gin.Context) {
 
 	item, err := h.svc.AddToBlocklist(c.Request.Context(), req, currentUserLabel(c))
 	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			errors.Fail(c, errors.ErrConflict)
+			return
+		}
 		errors.Internal(c, err)
 		return
 	}
@@ -131,6 +149,10 @@ func (h *Handler) RemoveFromBlocklist(c *gin.Context) {
 	id := c.Param("id")
 	err := h.svc.RemoveFromBlocklist(c.Request.Context(), id)
 	if err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.Internal(c, err)
 		return
 	}

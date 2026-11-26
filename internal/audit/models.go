@@ -13,3 +13,13 @@ type AuditLog struct {
 	PrevHash  string    `json:"prev_hash" bson:"prev_hash"`
 	Timestamp time.Time `json:"timestamp" bson:"ts"`
 }
+
+type ChainVerification struct {
+	Valid         bool      `json:"valid"`
+	Checked       int       `json:"checked"`
+	FirstBrokenID int64     `json:"first_broken_id,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+	LatestHash    string    `json:"latest_hash,omitempty"`
+	VerifiedAt    time.Time `json:"verified_at"`
+}
+

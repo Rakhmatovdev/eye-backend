@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"time"
 )
@@ -228,4 +229,97 @@ func DetectBurstActivity(rows []ActivityRow, now time.Time, minCount int, multip
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
 	return out
+}
+
+/* ---------------------------- statistical_outlier --------------------------- */
+
+// StatRow is one entity's value for whatever population the
+// statistical_outlier detector is scoring — e.g. risk_score. HasValue
+// distinguishes "no risk_score recorded" from an actual value of 0, since
+// treating a missing value as 0 would silently pull the population mean
+// down and could itself look like a low outlier.
+type StatRow struct {
+	EntityID string
+	Label    string
+	Value    float64
+	HasValue bool
+}
+
+// DetectStatisticalOutliers flags entities whose value is a population
+// z-score outlier — a complementary, distribution-relative signal to
+// risk_threshold's fixed cutoff (score >= 80 always, regardless of what the
+// rest of the population looks like). A single unusually-high value in an
+// otherwise low-risk population is exactly the kind of thing a fixed
+// threshold misses if the population happens to sit under 80, and a fixed
+// threshold can also over-trigger if most of the population legitimately
+// runs high.
+//
+// Requires at least minSample values with HasValue=true to compute a
+// meaningful mean/stddev — returns nil below that rather than flagging
+// everything as "anomalous" against a near-empty population. Also returns
+// nil if the population has zero variance (stddev=0), since z-score is
+// undefined there.
+func DetectStatisticalOutliers(rows []StatRow, zThreshold float64, minSample int) []Pattern {
+	values := make([]float64, 0, len(rows))
+	for _, r := range rows {
+		if r.HasValue {
+			values = append(values, r.Value)
+		}
+	}
+	if len(values) < minSample {
+		return nil
+	}
+
+	mean := meanOf(values)
+	stddev := stddevOf(values, mean)
+	if stddev == 0 {
+		return nil
+	}
+
+	var out []Pattern
+	for _, r := range rows {
+		if !r.HasValue {
+			continue
+		}
+		z := (r.Value - mean) / stddev
+		if z < zThreshold {
+			continue
+		}
+		label := nameOrID(r.Label, r.EntityID)
+		out = append(out, Pattern{
+			Type:  "statistical_outlier",
+			Score: clampScore(int(math.Round(z * 20))),
+			Title: fmt.Sprintf("Statistical risk outlier: %s", label),
+			Description: fmt.Sprintf("%s's risk score (%.0f) is %.1f standard deviations above the population mean (%.1f ± %.1f) — a statistical outlier independent of any fixed threshold.",
+				label, r.Value, z, mean, stddev),
+			EntityIDs: []string{r.EntityID},
+			Evidence: []string{
+				fmt.Sprintf("value=%.1f population_mean=%.1f population_stddev=%.1f z_score=%.2f sample_size=%d",
+					r.Value, mean, stddev, z, len(values)),
+			},
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	return out
+}
+
+func meanOf(values []float64) float64 {
+	sum := 0.0
+	for _, v := range values {
+		sum += v
+	}
+	return sum / float64(len(values))
+}
+
+// stddevOf computes the population standard deviation (divides by N, not
+// N-1) — appropriate here since `values` is the full observed population
+// (every entity with a recorded value), not a sample drawn from a larger
+// unobserved population.
+func stddevOf(values []float64, mean float64) float64 {
+	sumSq := 0.0
+	for _, v := range values {
+		d := v - mean
+		sumSq += d * d
+	}
+	return math.Sqrt(sumSq / float64(len(values)))
 }

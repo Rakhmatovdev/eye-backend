@@ -1,6 +1,31 @@
 package config
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
+
+func TestEnvironmentOnlyConfiguration(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("SMTP_HOST", "mail.example.test")
+	t.Setenv("SMTP_USERNAME", "mailer")
+	t.Setenv("SMTP_PASSWORD", "test-only")
+	t.Setenv("SMTP_FROM", "app@example.test")
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	t.Setenv("SEED_ADMIN_PASSWORD", "test-admin-password")
+	t.Setenv("CORS_ORIGINS", "http://localhost:3000, http://localhost:3001")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SMTPHost != "mail.example.test" || cfg.SMTPUsername != "mailer" || cfg.SMTPPassword != "test-only" || cfg.SMTPFrom != "app@example.test" || cfg.AnthropicAPIKey != "test-key" || cfg.SeedAdminPassword != "test-admin-password" {
+		t.Fatal("environment-only settings were not loaded")
+	}
+	want := []string{"http://localhost:3000", "http://localhost:3001"}
+	if !reflect.DeepEqual(cfg.CORSOrigins, want) {
+		t.Fatalf("origins = %v; want %v", cfg.CORSOrigins, want)
+	}
+}
 
 func TestIsWeakSecret(t *testing.T) {
 	weak := []string{

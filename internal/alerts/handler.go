@@ -28,11 +28,26 @@ func currentUser(c *gin.Context) string {
 	return c.GetString(mw.ContextKeyEmail)
 }
 
+func (h *Handler) checkAlertAccess(c *gin.Context) bool {
+	err := h.svc.CanAccessAlert(c.Request.Context(), c.Param("id"), mw.GetClearanceLevel(c), mw.GetUserRole(c) == "admin")
+	if err == nil {
+		return true
+	}
+	if stderrors.Is(err, ErrEntityForbidden) {
+		apperrors.FailMsg(c, http.StatusForbidden, err.Error())
+	} else if stderrors.Is(err, mongo.ErrNoDocuments) {
+		apperrors.Fail(c, apperrors.ErrNotFound)
+	} else {
+		apperrors.Internal(c, err)
+	}
+	return false
+}
+
 /* -------------------------------- Watchlist ------------------------------- */
 
 // ListWatchlist godoc - GET /api/v1/watchlist
 func (h *Handler) ListWatchlist(c *gin.Context) {
-	list, err := h.svc.ListWatchlist(c.Request.Context())
+	list, err := h.svc.ListWatchlistAccessible(c.Request.Context(), mw.GetClearanceLevel(c), mw.GetUserRole(c) == "admin")
 	if err != nil {
 		apperrors.Internal(c, err)
 		return
@@ -49,13 +64,15 @@ func (h *Handler) AddWatchlist(c *gin.Context) {
 		return
 	}
 
-	entry, err := h.svc.AddWatchlist(c.Request.Context(), req, currentUser(c))
+	entry, err := h.svc.AddWatchlistAccessible(c.Request.Context(), req, currentUser(c), mw.GetClearanceLevel(c), mw.GetUserRole(c) == "admin")
 	if err != nil {
 		switch {
 		case stderrors.Is(err, ErrAlreadyWatchlisted):
 			apperrors.Fail(c, apperrors.ErrConflict)
 		case stderrors.Is(err, ErrEntityNotFound):
 			apperrors.Fail(c, apperrors.ErrNotFound)
+		case stderrors.Is(err, ErrEntityForbidden):
+			apperrors.FailMsg(c, http.StatusForbidden, err.Error())
 		default:
 			apperrors.Internal(c, err)
 		}
@@ -67,7 +84,11 @@ func (h *Handler) AddWatchlist(c *gin.Context) {
 // DeleteWatchlist godoc - DELETE /api/v1/watchlist/:id
 func (h *Handler) DeleteWatchlist(c *gin.Context) {
 	id := c.Param("id")
-	if err := h.svc.DeleteWatchlist(c.Request.Context(), id); err != nil {
+	if err := h.svc.DeleteWatchlistOwned(c.Request.Context(), id, currentUser(c), mw.GetUserRole(c) == "admin"); err != nil {
+		if stderrors.Is(err, ErrWatchlistNotFound) {
+			apperrors.Fail(c, apperrors.ErrNotFound)
+			return
+		}
 		if stderrors.Is(err, mongo.ErrNoDocuments) {
 			apperrors.Fail(c, apperrors.ErrNotFound)
 			return
@@ -96,7 +117,7 @@ func (h *Handler) ListAlerts(c *gin.Context) {
 		pg = pagination.Params{Page: 1, Limit: pagination.DefaultLimit}
 	}
 
-	list, total, err := h.svc.ListAlerts(c.Request.Context(), ackFilter, severity, pg)
+	list, total, err := h.svc.ListAlertsAccessible(c.Request.Context(), ackFilter, severity, pg, mw.GetClearanceLevel(c), mw.GetUserRole(c) == "admin")
 	if err != nil {
 		apperrors.Internal(c, err)
 		return
@@ -106,14 +127,61 @@ func (h *Handler) ListAlerts(c *gin.Context) {
 
 // AckAlert godoc - PATCH /api/v1/alerts/:id/ack
 func (h *Handler) AckAlert(c *gin.Context) {
+	if !h.checkAlertAccess(c) {
+		return
+	}
 	id := c.Param("id")
-	a, err := h.svc.AckAlert(c.Request.Context(), id, currentUser(c))
+	a, err := h.svc.AckAlert(c.Request.Context(), id, currentUser(c), mw.GetUserID(c))
 	if err != nil {
 		if stderrors.Is(err, mongo.ErrNoDocuments) {
 			apperrors.Fail(c, apperrors.ErrNotFound)
 			return
 		}
 		apperrors.Internal(c, err)
+		return
+	}
+	apperrors.OK(c, a)
+}
+
+func (h *Handler) ChangeAlertState(c *gin.Context) {
+	var req AlertStateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apperrors.FailMsg(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.checkAlertAccess(c) {
+		return
+	}
+	a, err := h.svc.ChangeAlertState(c.Request.Context(), c.Param("id"), mw.GetUserID(c), req.State, req.Note)
+	if err != nil {
+		if stderrors.Is(err, ErrInvalidAlertState) {
+			apperrors.FailMsg(c, http.StatusConflict, err.Error())
+		} else if stderrors.Is(err, mongo.ErrNoDocuments) {
+			apperrors.Fail(c, apperrors.ErrNotFound)
+		} else {
+			apperrors.Internal(c, err)
+		}
+		return
+	}
+	apperrors.OK(c, a)
+}
+
+func (h *Handler) AssignAlert(c *gin.Context) {
+	var req AlertAssignmentRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apperrors.FailMsg(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.checkAlertAccess(c) {
+		return
+	}
+	a, err := h.svc.AssignAlert(c.Request.Context(), c.Param("id"), mw.GetUserID(c), req.UserID)
+	if err != nil {
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			apperrors.Fail(c, apperrors.ErrNotFound)
+		} else {
+			apperrors.Internal(c, err)
+		}
 		return
 	}
 	apperrors.OK(c, a)

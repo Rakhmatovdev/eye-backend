@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"intelligence-platform/pkg/crypto"
@@ -81,6 +82,13 @@ func (s *Service) List(ctx context.Context, f ListUsersFilter) ([]*User, int64, 
 
 // Create creates a new user.
 func (s *Service) Create(ctx context.Context, req CreateUserRequest) (*User, error) {
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	req.FirstName = strings.TrimSpace(req.FirstName)
+	req.LastName = strings.TrimSpace(req.LastName)
+	req.Department = strings.TrimSpace(req.Department)
+	if req.FirstName == "" || req.LastName == "" {
+		return nil, fmt.Errorf("first and last name are required")
+	}
 	hash, err := crypto.HashPassword(req.Password)
 	if err != nil {
 		return nil, fmt.Errorf("failed to hash password: %w", err)
@@ -143,10 +151,18 @@ func (s *Service) GetByID(ctx context.Context, id string) (*User, error) {
 func (s *Service) Update(ctx context.Context, id string, req UpdateUserRequest) (*User, error) {
 	set := bson.M{}
 	if req.FirstName != nil {
-		set["first_name"] = *req.FirstName
+		value := strings.TrimSpace(*req.FirstName)
+		if value == "" {
+			return nil, fmt.Errorf("first name cannot be empty")
+		}
+		set["first_name"] = value
 	}
 	if req.LastName != nil {
-		set["last_name"] = *req.LastName
+		value := strings.TrimSpace(*req.LastName)
+		if value == "" {
+			return nil, fmt.Errorf("last name cannot be empty")
+		}
+		set["last_name"] = value
 	}
 	if req.Role != nil {
 		set["role"] = *req.Role
@@ -155,7 +171,7 @@ func (s *Service) Update(ctx context.Context, id string, req UpdateUserRequest) 
 		set["clearance_level"] = *req.ClearanceLevel
 	}
 	if req.Department != nil {
-		set["department"] = *req.Department
+		set["department"] = strings.TrimSpace(*req.Department)
 	}
 	if len(set) == 0 {
 		return s.GetByID(ctx, id)
@@ -186,12 +202,24 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 
 // Suspend sets a user's status to 'suspended'.
 func (s *Service) Suspend(ctx context.Context, id string) error {
-	_, err := s.col().UpdateByID(ctx, id, bson.M{"$set": bson.M{"status": "suspended", "updated_at": time.Now()}})
-	return err
+	res, err := s.col().UpdateByID(ctx, id, bson.M{"$set": bson.M{"status": "suspended", "updated_at": time.Now()}})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
+	return nil
 }
 
 // Activate sets a user's status to 'active'.
 func (s *Service) Activate(ctx context.Context, id string) error {
-	_, err := s.col().UpdateByID(ctx, id, bson.M{"$set": bson.M{"status": "active", "updated_at": time.Now()}})
-	return err
+	res, err := s.col().UpdateByID(ctx, id, bson.M{"$set": bson.M{"status": "active", "updated_at": time.Now()}})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
+	}
+	return nil
 }

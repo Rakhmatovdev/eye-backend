@@ -27,7 +27,7 @@ type CreateUserRequest struct {
 	Password       string `json:"password" binding:"required,min=8"`
 	FirstName      string `json:"first_name" binding:"required"`
 	LastName       string `json:"last_name" binding:"required"`
-	Role           string `json:"role" binding:"required,oneof=admin analyst viewer"`
+	Role           string `json:"role" binding:"required,oneof=admin analyst viewer operator auditor"`
 	ClearanceLevel int    `json:"clearance_level" binding:"min=0,max=5"`
 	Department     string `json:"department"`
 }
@@ -36,7 +36,7 @@ type CreateUserRequest struct {
 type UpdateUserRequest struct {
 	FirstName      *string `json:"first_name"`
 	LastName       *string `json:"last_name"`
-	Role           *string `json:"role" binding:"omitempty,oneof=admin analyst viewer"`
+	Role           *string `json:"role" binding:"omitempty,oneof=admin analyst viewer operator auditor"`
 	ClearanceLevel *int    `json:"clearance_level" binding:"omitempty,min=0,max=5"`
 	Department     *string `json:"department"`
 }

@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"intelligence-platform/pkg/telemetry"
 	"os"
 	"time"
 
@@ -52,7 +53,6 @@ func Middleware(l *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
-		query := c.Request.URL.RawQuery
 
 		c.Next()
 
@@ -60,7 +60,7 @@ func Middleware(l *zap.Logger) gin.HandlerFunc {
 			zap.Int("status", c.Writer.Status()),
 			zap.String("method", c.Request.Method),
 			zap.String("path", path),
-			zap.String("query", query),
+			zap.String("request_id", telemetry.ID(c.Request.Context())),
 			zap.String("ip", c.ClientIP()),
 			zap.Duration("latency", time.Since(start)),
 		)

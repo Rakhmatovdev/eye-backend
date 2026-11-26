@@ -1,12 +1,15 @@
 package events
 
 import (
+	stderrors "errors"
 	"net/http"
 
 	"intelligence-platform/pkg/errors"
+	mw "intelligence-platform/pkg/middleware"
 	"intelligence-platform/pkg/pagination"
 
 	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type Handler struct {
@@ -25,7 +28,7 @@ func (h *Handler) List(c *gin.Context) {
 		pgPtr = &pg
 	}
 
-	list, total, err := h.svc.List(c.Request.Context(), c.Query("type"), c.Query("entity_id"), pgPtr)
+	list, total, err := h.svc.ListAccessible(c.Request.Context(), c.Query("type"), c.Query("entity_id"), mw.GetClearanceLevel(c), mw.GetUserRole(c) == "admin", pgPtr)
 	if err != nil {
 		errors.Internal(c, err)
 		return
@@ -45,8 +48,20 @@ func (h *Handler) Create(c *gin.Context) {
 		errors.FailMsg(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	e, err := h.svc.Create(c.Request.Context(), req)
+	e, err := h.svc.CreateAccessible(c.Request.Context(), req, mw.GetClearanceLevel(c), mw.GetUserRole(c) == "admin")
 	if err != nil {
+		if stderrors.Is(err, ErrEventEntityForbidden) {
+			errors.FailMsg(c, http.StatusForbidden, err.Error())
+			return
+		}
+		if stderrors.Is(err, ErrEventEntityRequired) {
+			errors.FailMsg(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if stderrors.Is(err, mongo.ErrNoDocuments) {
+			errors.Fail(c, errors.ErrNotFound)
+			return
+		}
 		errors.Internal(c, err)
 		return
 	}

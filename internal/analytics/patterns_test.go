@@ -129,3 +129,71 @@ func TestDetectBurstActivity_IgnoresFutureAndEmptyEntity(t *testing.T) {
 		t.Fatalf("expected no patterns, got %+v", got)
 	}
 }
+
+func TestDetectStatisticalOutliers_FlagsHighZScore(t *testing.T) {
+	// Population: five clustered low scores (~20) plus one far outlier (95).
+	// mean ≈ 32.5, stddev ≈ 27.4, so the outlier's z-score (~2.29) clears the
+	// 2.0 threshold while every clustered value stays well under it.
+	rows := []StatRow{
+		{EntityID: "ent-a", Label: "A", Value: 18, HasValue: true},
+		{EntityID: "ent-b", Label: "B", Value: 20, HasValue: true},
+		{EntityID: "ent-c", Label: "C", Value: 22, HasValue: true},
+		{EntityID: "ent-d", Label: "D", Value: 19, HasValue: true},
+		{EntityID: "ent-e", Label: "E", Value: 21, HasValue: true},
+		{EntityID: "ent-outlier", Label: "Outlier", Value: 95, HasValue: true},
+	}
+
+	got := DetectStatisticalOutliers(rows, 2.0, 5)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 outlier pattern, got %d: %+v", len(got), got)
+	}
+	if got[0].EntityIDs[0] != "ent-outlier" {
+		t.Fatalf("expected ent-outlier flagged, got %+v", got[0])
+	}
+	if got[0].Type != "statistical_outlier" {
+		t.Fatalf("expected type statistical_outlier, got %s", got[0].Type)
+	}
+}
+
+func TestDetectStatisticalOutliers_BelowMinSampleReturnsNil(t *testing.T) {
+	rows := []StatRow{
+		{EntityID: "ent-a", Value: 10, HasValue: true},
+		{EntityID: "ent-b", Value: 99, HasValue: true},
+	}
+	got := DetectStatisticalOutliers(rows, 2.0, 5)
+	if got != nil {
+		t.Fatalf("expected nil below minSample, got %+v", got)
+	}
+}
+
+func TestDetectStatisticalOutliers_IgnoresMissingValues(t *testing.T) {
+	rows := []StatRow{
+		{EntityID: "ent-a", Value: 20, HasValue: true},
+		{EntityID: "ent-b", Value: 21, HasValue: true},
+		{EntityID: "ent-c", Value: 19, HasValue: true},
+		{EntityID: "ent-d", Value: 22, HasValue: true},
+		{EntityID: "ent-e", Value: 18, HasValue: true},
+		// No recorded value — must not be treated as 0 and must never be flagged.
+		{EntityID: "ent-no-value", HasValue: false},
+	}
+	got := DetectStatisticalOutliers(rows, 2.0, 5)
+	for _, p := range got {
+		if p.EntityIDs[0] == "ent-no-value" {
+			t.Fatalf("entity with no recorded value must never be flagged, got %+v", got)
+		}
+	}
+}
+
+func TestDetectStatisticalOutliers_ZeroVarianceReturnsNil(t *testing.T) {
+	rows := []StatRow{
+		{EntityID: "ent-a", Value: 50, HasValue: true},
+		{EntityID: "ent-b", Value: 50, HasValue: true},
+		{EntityID: "ent-c", Value: 50, HasValue: true},
+		{EntityID: "ent-d", Value: 50, HasValue: true},
+		{EntityID: "ent-e", Value: 50, HasValue: true},
+	}
+	got := DetectStatisticalOutliers(rows, 2.0, 5)
+	if got != nil {
+		t.Fatalf("expected nil with zero variance, got %+v", got)
+	}
+}

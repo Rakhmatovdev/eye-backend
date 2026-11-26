@@ -140,3 +140,45 @@ func RecordForgotPasswordAttempt(identifier string) {
 	defer cancel()
 	_, _ = attemptStore().Increment(ctx, forgotKind, identifier, forgotPasswordWindow)
 }
+
+// Pentest passive-header-check throttling — same request-counting technique
+// as forgot-password above. This is the only pentest endpoint that makes a
+// real outbound request, so without a quota an admin session could be used
+// to hammer one external target with repeated calls; capped per caller
+// rather than globally so it doesn't interfere with other admins.
+
+const (
+	maxPassiveChecks   = 10
+	passiveCheckWindow = 5 * time.Minute
+)
+
+const passiveCheckKind = "passive_check"
+
+// CheckPassiveCheckLimit reports whether identifier has exceeded the
+// passive-check quota for the current window and, if so, how long until it
+// resets.
+func CheckPassiveCheckLimit(identifier string) (bool, time.Duration, error) {
+	ctx, cancel := storeCtx()
+	defer cancel()
+
+	rec, ok, err := attemptStore().Get(ctx, passiveCheckKind, identifier)
+	if err != nil || !ok {
+		return false, 0, err
+	}
+	now := time.Now()
+	if now.After(rec.WindowEnd) {
+		return false, 0, nil
+	}
+	if rec.Count >= maxPassiveChecks {
+		return true, rec.WindowEnd.Sub(now), nil
+	}
+	return false, 0, nil
+}
+
+// RecordPassiveCheck increments the request counter for an identifier,
+// starting a new window if the previous one has expired.
+func RecordPassiveCheck(identifier string) {
+	ctx, cancel := storeCtx()
+	defer cancel()
+	_, _ = attemptStore().Increment(ctx, passiveCheckKind, identifier, passiveCheckWindow)
+}
